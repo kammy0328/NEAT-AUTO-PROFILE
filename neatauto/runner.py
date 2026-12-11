@@ -536,12 +536,16 @@ class Runner:
             raise Alert(f"{reason}\n재시작 후 {e}")
         self.link = link
         end = time.time() + 120                     # 메인 창이 뜨고 응답할 때까지
+        m = 0
         while time.time() < end:
             m = self.resolve_main()
             if m and not win.is_hung(m):
                 break
             time.sleep(0.5)
         time.sleep(3)
+        if m:
+            log.info("재시작: 다빈치 맨 앞으로 %s", win.bring_to_front(m))
+            time.sleep(0.5)
         if start is not None:
             for _ in range(3):
                 link.goto_frame(start)
@@ -552,6 +556,18 @@ class Runner:
         self.boxes = [None, None]
         self._hung_since = self._odd_since = 0
         log.info("다빈치 재시작 완료 → 클립 %s 부터 이어서", iid)
+
+    def front(self, main):
+        """화면에서 찾고 클릭하려면 다빈치가 보여야 한다. 다른 창(크롬 등)이 덮고 있으면 맨 앞으로."""
+        if win.is_foreground(main):
+            return
+        # Neat 창 · 확인창이 떠 있으면 그게 앞이어야 하므로 건드리지 않는다
+        if self.neat_main() or self.confirm():
+            return
+        ok = win.bring_to_front(main)
+        time.sleep(0.2)
+        if not ok:
+            log.warning("다빈치를 맨 앞으로 가져오지 못함 (포그라운드 %s)", ok)
 
     def pick_frame(self, pre, iid, start):
         """분석 결과로 검은 화면이면 'black', 아니면 고른 프레임으로 재생헤드를 옮기고 'ok'."""
@@ -590,6 +606,7 @@ class Runner:
         None = 이미 선택돼 있음 (방금 맨 앞에 붙여넣은 노드). 처리했으면 True."""
         nr_box, prep_box = self.boxes
         main = self.resolve_main()
+        self.front(main)
         self._t = time.perf_counter()
         if how == "nr":
             nr_box = self.select_nr(pre, main, nr_box)
@@ -608,6 +625,7 @@ class Runner:
         box = None
         end = time.time() + (1.5 if nr_box else 10)     # 첫 클립 · 재시작 직후엔 화면이 늦게 뜰 수 있음
         while time.time() < end and not box:
+            self.front(main)                      # 중간에 다른 창이 덮어도 다시 앞으로
             box = self.find_in("nr", main, nr_box)
             if not box:
                 time.sleep(0.08)
@@ -683,6 +701,7 @@ class Runner:
         end = time.time() + (1.0 if soft else 2.0 if prep_box else 5)
         while time.time() < end and not box:
             time.sleep(0.03)
+            self.front(main)
             box = self.find_in("prep", main, prep_box)
         if not box and soft:
             return None
@@ -846,6 +865,7 @@ class Runner:
     def next_clip(self, iid) -> bool:
         """↓ 를 누르고 선택된 클립이 바뀌었는지 API 로 확인. 안 바뀌면 마지막 클립."""
         main = self.resolve_main()
+        self.front(main)
         win.foreground(main)
         win.key(win.VK_DOWN, extended=True)
         t0 = time.time()

@@ -64,6 +64,8 @@ if IS_WIN:
     user32.BringWindowToTop.argtypes = [wt.HWND]
     user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
     user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+    user32.IsIconic.argtypes = [wt.HWND]
+    user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
     kernel32.OpenProcess.restype = wt.HANDLE
     kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
     kernel32.CloseHandle.argtypes = [wt.HANDLE]
@@ -207,6 +209,27 @@ def foreground(hwnd):
     finally:
         if other and other != cur:
             user32.AttachThreadInput(cur, other, False)
+
+
+def bring_to_front(hwnd) -> bool:
+    """창을 확실히 맨 앞으로 (최소화면 복원). Windows 는 다른 프로그램이 쓰는 중이면 SetForegroundWindow 를
+    막을 수 있어서, 잠깐 '항상 위'로 올렸다가 내리는 방법을 같이 쓴다. 이미 앞이면 아무것도 안 한다."""
+    _need_win()
+    if not hwnd:
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)                                 # SW_RESTORE
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    flags = 0x0001 | 0x0002 | 0x0040                               # NOSIZE | NOMOVE | SHOWWINDOW
+    user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, flags)       # HWND_TOPMOST
+    user32.SetWindowPos(hwnd, wt.HWND(-2), 0, 0, 0, 0, flags)       # HWND_NOTOPMOST (순서는 맨 위에 남음)
+    foreground(hwnd)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def is_foreground(hwnd) -> bool:
+    return bool(IS_WIN and hwnd and user32.GetForegroundWindow() == hwnd)
 
 
 def move_window(hwnd, x: int, y: int):
