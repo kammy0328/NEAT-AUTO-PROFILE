@@ -291,16 +291,27 @@ class ResolveLink:
             raise ResolveError(f"타임라인 '{ctx['timeline']}' 를 다시 열지 못했습니다.")
         _call(self.resolve, "OpenPage", "color")
 
-    def goto_frame(self, frame: int) -> bool:
+    def timeline_rate(self) -> tuple[float, bool]:
+        """(fps, 드롭 프레임). '29.97 DF' 같은 값도 읽는다."""
+        import re
         tl = self.timeline()
-        project = self.project()
-        fps = _call(tl, "GetSetting", "timelineFrameRate") or _call(project, "GetSetting", "timelineFrameRate", default="24")
-        try:
-            fps = float(fps)
-        except (TypeError, ValueError):
-            fps = 24.0
-        drop = str(_call(tl, "GetSetting", "timelineDropFrameTimecode", default="0")) == "1"
-        return bool(_call(tl, "SetCurrentTimecode", frames_to_tc(frame, fps, drop), default=False))
+        raw = _call(tl, "GetSetting", "timelineFrameRate") or _call(self.project(), "GetSetting", "timelineFrameRate", default="24")
+        m = re.search(r"\d+(?:\.\d+)?", str(raw))
+        fps = float(m.group()) if m else 24.0
+        drop = str(_call(tl, "GetSetting", "timelineDropFrameTimecode", default="0")) == "1" or "DF" in str(raw).upper()
+        return fps, drop
+
+    def current_tc(self) -> str:
+        return str(_call(self.timeline(), "GetCurrentTimecode", default="") or "")
+
+    def goto_frame(self, frame: int) -> tuple[bool, str, str]:
+        """재생헤드를 타임라인 frame 으로. (성공, 목표 TC, 실제 TC)"""
+        fps, drop = self.timeline_rate()
+        tc = frames_to_tc(frame, fps, drop)
+        _call(self.timeline(), "SetCurrentTimecode", tc)
+        actual = self.current_tc()
+        same = actual.replace(";", ":") == tc.replace(";", ":")
+        return same, tc, actual
 
     def quit(self):
         _call(self.resolve, "Quit")

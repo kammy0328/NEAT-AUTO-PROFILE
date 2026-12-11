@@ -225,7 +225,9 @@ class Runner:
                 if not self._odd_since:
                     self._odd_since = time.time()
                 elif time.time() - self._odd_since > 1.0:
-                    raise Alert(f"클립 #{self.clip_no}: 처음 보는 창이 떴습니다: '{h.title or '(제목 없음)'}'")
+                    p = self.save_debug("window")
+                    raise Alert(f"클립 #{self.clip_no}: 처음 보는 창이 떴습니다: '{h.title or '(제목 없음)'}'"
+                                + (f"\n화면 저장: {p}" if p else ""))
             else:
                 self._odd_since = 0
 
@@ -540,12 +542,21 @@ class Runner:
         if r.black:
             return "black"
         if r.best is not None and start is not None:
-            for _ in range(3):
-                self.link.goto_frame(start + r.best)
-                time.sleep(0.12)
-                if ResolveLink.item_id(self.link.current_item()) == iid:
+            before = self.link.current_tc()
+            ok, tc, actual = False, "", ""
+            for _ in range(5):
+                ok, tc, actual = self.link.goto_frame(start + r.best)
+                time.sleep(0.1)
+                actual = self.link.current_tc()
+                ok = actual.replace(";", ":") == tc.replace(";", ":")
+                if ok and ResolveLink.item_id(self.link.current_item()) == iid:
                     break
-            log.info("%s: 프레임 +%d 에서 프로파일", pre, r.best)
+                ok = False
+            log.info("%s: 재생헤드 %s → 목표 %s (+%d) · 실제 %s", pre, before, tc, r.best, actual)
+            if not ok:
+                raise Alert(f"{pre}: 재생헤드를 고른 프레임(+{r.best}, {tc})으로 옮기지 못했습니다 (지금 {actual}).\n"
+                            "검은 프레임에서 프로파일이 잡히지 않게 여기서 멈췄습니다.")
+            time.sleep(0.15)                       # 뷰어가 그 프레임으로 갱신될 시간
         return "ok"
 
     def mark(self, step):
