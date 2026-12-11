@@ -1,0 +1,222 @@
+"""항상 위에 뜨는 작은 오버레이 (tkinter). 시작 · 일시정지 · 중지 · 진행 상황.
+
+오버레이는 화면 캡처에서 빠지게 해서(SetWindowDisplayAffinity) 이미지 검색에 걸리지 않는다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import tkinter as tk
+from tkinter import messagebox
+
+from . import win
+from .runner import Runner, app_dir
+
+BG, BG_ALERT = "#18181B", "#4A1A1E"
+FG, DIM, ACCENT = "#E6E6E6", "#8A8A8A", "#6EC1FF"
+BTN, BTN_ON, BTN_OFF = "#3A3A42", "#2D6CDF", "#26262A"
+FONT = "Malgun Gothic"
+
+
+def _settings_path() -> str:
+    return os.path.join(app_dir(), "NeatAutoProfile_settings.json")
+
+
+class Overlay:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.q: queue.Queue = queue.Queue()
+        self.runner = Runner(lambda kind, **d: self.q.put((kind, d)))
+        self._drag = None
+        self.enabled = {}
+
+        r = self.root
+        r.title("Neat Auto Profile")
+        r.overrideredirect(True)
+        r.attributes("-topmost", True)
+        r.configure(bg=BG)
+        try:
+            r.tk.call("tk", "scaling", r.winfo_fpixels("1i") / 72.0)
+        except tk.TclError:
+            pass
+
+        self.frame = tk.Frame(r, bg=BG, padx=14, pady=10, highlightthickness=1, highlightbackground="#33333A")
+        self.frame.pack(fill="both", expand=True)
+
+        top = tk.Frame(self.frame, bg=BG)
+        top.pack(fill="x")
+        self.title = tk.Label(top, text="NEAT AUTO PROFILE", bg=BG, fg=ACCENT, font=(FONT, 9, "bold"))
+        self.title.pack(side="left")
+        self.close_btn = tk.Label(top, text="✕", bg=BG, fg=DIM, font=(FONT, 10), cursor="hand2")
+        self.close_btn.pack(side="right")
+        self.close_btn.bind("<Button-1>", lambda e: self.quit())
+
+        self.status = tk.Label(self.frame, text="대기 중 · 컬러 페이지에서 시작할 클립을 고르고 시작",
+                               bg=BG, fg=FG, font=(FONT, 9), justify="left", anchor="w",
+                               wraplength=int(340 * r.winfo_fpixels("1i") / 96))
+        self.status.pack(fill="x", pady=(6, 2))
+        self.bar = tk.Canvas(self.frame, height=5, bg="#2A2A2E", highlightthickness=0)
+        self.bar.pack(fill="x", pady=(2, 2))
+        self.info = tk.Label(self.frame, text="", bg=BG, fg="#9A9A9A", font=(FONT, 8), anchor="w")
+        self.info.pack(fill="x")
+
+        row = tk.Frame(self.frame, bg=BG)
+        row.pack(fill="x", pady=(8, 0))
+        self.b_start = self._btn(row, "시작", self.on_start)
+        self.b_pause = self._btn(row, "일시정지", self.on_pause)
+        self.b_stop = self._btn(row, "중지", self.on_stop)
+
+        self.help = tk.Label(self.frame, text="실행 중에도 마우스 사용 가능 (Resolve 창 위 작업만 피해주세요)\n"
+                                              "OpenFX 패널과 노드 에디터의 NR 노드가 화면에 보여야 합니다",
+                             bg=BG, fg="#5E5E66", font=(FONT, 8), justify="left", anchor="w")
+        self.help.pack(fill="x", pady=(10, 0))
+
+        for wdg in (self.frame, top, self.title, self.status, self.info, self.help, row):
+            wdg.bind("<ButtonPress-1>", self._drag_start)
+            wdg.bind("<B1-Motion>", self._drag_move)
+            wdg.bind("<ButtonRelease-1>", lambda e: self._save())
+
+        self._set(self.b_start, True, accent=True)
+        self._set(self.b_pause, False)
+        self._set(self.b_stop, False)
+
+        r.update_idletasks()
+        self._place()
+        r.after(50, self._after_show)
+        r.after(100, self._poll)
+        self._total = 0
+        self._t_start = 0.0
+
+    # ------------------------------------------------------------ 위젯
+    def _btn(self, parent, text, cmd):
+        b = tk.Label(parent, text=text, bg=BTN, fg=FG, font=(FONT, 9), width=9, pady=5, cursor="hand2")
+        b.pack(side="left", padx=(0, 6), expand=True, fill="x")
+        b.bind("<Button-1>", lambda e: self.enabled.get(b) and cmd())
+        return b
+
+    def _set(self, b, on, accent=False):
+        self.enabled[b] = on
+        b.configure(bg=(BTN_ON if accent else BTN) if on else BTN_OFF, fg=FG if on else "#55555C")
+
+    def _after_show(self):
+        try:
+            h = win.root_hwnd(self.root.winfo_id())
+            self.runner.overlay_hwnd = h
+            win.exclude_from_capture(h)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _drag_start(self, e):
+        self._drag = (e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y())
+
+    def _drag_move(self, e):
+        if self._drag:
+            self.root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
+
+    def _place(self):
+        try:
+            with open(_settings_path(), encoding="utf-8") as f:
+                s = json.load(f)
+            self.root.geometry(f"+{int(s['x'])}+{int(s['y'])}")
+            return
+        except Exception:  # noqa: BLE001
+            pass
+        w = self.root.winfo_reqwidth()
+        self.root.geometry(f"+{self.root.winfo_screenwidth() - w - 40}+40")
+
+    def _save(self):
+        try:
+            with open(_settings_path(), "w", encoding="utf-8") as f:
+                json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _bg(self, color):
+        for wdg in (self.root, self.frame, self.title, self.status, self.info, self.help,
+                    self.close_btn, self.title.master, self.b_start.master):
+            wdg.configure(bg=color)
+
+    def _draw_bar(self, frac):
+        self.bar.delete("all")
+        w = self.bar.winfo_width()
+        self.bar.create_rectangle(0, 0, int(w * max(0.0, min(1.0, frac))), 5, fill="#3FA9FF", width=0)
+
+    # ------------------------------------------------------------ 버튼
+    def on_start(self):
+        import time
+        self._bg(BG)
+        self._t_start = time.time()
+        self.status.configure(text="Resolve 연결 중…")
+        self.b_pause.configure(text="일시정지")
+        self._set(self.b_start, False)
+        self._set(self.b_pause, True)
+        self._set(self.b_stop, True)
+        self._draw_bar(0)
+        self.runner.start()
+        self._tick()
+
+    def on_pause(self):
+        self.runner.pause = not self.runner.pause
+        self.b_pause.configure(text="재개" if self.runner.pause else "일시정지")
+        if self.runner.pause:
+            self.status.configure(text="현재 클립 끝나면 일시정지")
+
+    def on_stop(self):
+        self.status.configure(text="중지 중…")
+        self.runner.request_stop()
+
+    def quit(self):
+        self._save()
+        self.runner.request_stop()
+        self.root.destroy()
+
+    # ------------------------------------------------------------ 진행
+    def _tick(self):
+        import time
+        if not self.runner.running():
+            return
+        el = int(time.time() - self._t_start)
+        n = self.runner.done
+        avg = f"{el / n:.1f}s/클립" if n else "-"
+        self.info.configure(text=f"경과 {el // 60:02d}:{el % 60:02d}  ·  평균 {avg}  ·  완료 {n}  건너뜀 {self.runner.skipped}")
+        self.root.after(1000, self._tick)
+
+    def _poll(self):
+        try:
+            while True:
+                kind, d = self.q.get_nowait()
+                if kind == "status":
+                    self.status.configure(text=d["text"])
+                elif kind == "progress":
+                    self._total = d.get("total") or 0
+                    if self._total:
+                        self._draw_bar((d["clip"] - 1) / self._total)
+                elif kind == "done":
+                    self._finish(d)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll)
+
+    def _finish(self, d):
+        self._set(self.b_start, True, accent=True)
+        self._set(self.b_pause, False)
+        self._set(self.b_stop, False)
+        el = int(d["elapsed"])
+        tm = f"{el // 60:02d}:{el % 60:02d}"
+        if d["result"] == "end":
+            self._draw_bar(1)
+            self.status.configure(text=f"완료 · {d['done']}개 처리 · {d['skipped']}개 건너뜀 · {tm}")
+            win.beep("done")
+        elif d["result"] == "stop":
+            self.status.configure(text=f"중지됨 · {d['done']}개 완료 · {tm}")
+        else:
+            self._bg(BG_ALERT)
+            self.status.configure(text="⚠ 멈춤: " + d["msg"].replace("\n", " "))
+            win.beep("alert")
+            self.root.attributes("-topmost", True)
+            messagebox.showwarning("Neat Auto Profile · 멈춤",
+                                   f"{d['msg']}\n\n(이번 실행에서 {d['done']}개 완료)", parent=self.root)
+
+    def run(self):
+        self.root.mainloop()

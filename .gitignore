@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+dist/
+debug/
+NeatAutoProfile_log.txt
+NeatAutoProfile_settings.json

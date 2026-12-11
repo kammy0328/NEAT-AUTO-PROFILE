@@ -1,0 +1,481 @@
+"""자동 실행 로직 (작업 스레드에서 돈다).
+
+클립마다:
+  1. (API) 지금 클립에 'NR' 라벨 노드가 있는지 확인. 없으면 건너뜀
+  2. 노드 에디터에서 'NR' 라벨을 찾아 그 노드를 클릭 (클립마다 위치가 달라도 찾음)
+  3. OpenFX 패널의 Prepare Noise Profile 클릭
+  4. Neat 창이 열리면 Auto Profile → (작은 영역 확인창이 뜨면 Use the small area) → Apply
+  5. ↓ 로 다음 클립. (API) 선택된 클립이 안 바뀌면 끝
+이상한 창 · 오류 · 시간 초과 · Resolve 종료/무응답이면 Alert 로 멈춘다.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+import time
+import traceback
+
+import cv2
+
+from . import win
+from .resolve_api import ResolveError, ResolveLink
+from .vision import THRESH, Screen, Templates, find, max_bright
+
+log = logging.getLogger("neatauto")
+
+RPROC = "resolve.exe"
+
+# 4K 200% 화면 기준 좌표 (다른 배율이면 k 배)
+NR_TO_NODE = (54, 56)            # NR 라벨 템플릿 왼쪽 위 → 노드 썸네일 가운데
+NEAT_AUTO = (125, 161)           # Neat 창 왼쪽 위 → Auto Profile 글자 가운데
+NEAT_CANCEL = (277, 33)          # Neat 창 오른쪽 아래 → Cancel 가운데
+NEAT_APPLY = (130, 33)           # Neat 창 오른쪽 아래 → Apply 가운데
+APPLY_FROM_CANCEL = 147          # 이미지로 찾았을 때: Cancel 가운데 → Apply 가운데
+WHITE = 210                      # 활성 버튼 글자 밝기
+
+T_REACT, T_OPEN, T_PROFILE, T_HUNG, T_NEXT = 45, 180, 120, 90, 3.0
+
+
+def app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.getcwd()
+
+
+class Alert(Exception):
+    pass
+
+
+class Stopped(Exception):
+    pass
+
+
+class Runner:
+    def __init__(self, ui):
+        self.ui = ui                      # ui(kind, **data) : 'status' | 'progress' | 'done'
+        self.overlay_hwnd = 0
+        self.stop_evt = threading.Event()
+        self.pause = False
+        self.thread: threading.Thread | None = None
+        self.tpl = Templates()
+        self.done = 0
+        self.skipped = 0
+        self.clip_no = 0
+
+    # ------------------------------------------------------------ 제어
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        self.stop_evt.clear()
+        self.pause = False
+        self.thread = threading.Thread(target=self._main, daemon=True)
+        self.thread.start()
+
+    def request_stop(self):
+        self.pause = False
+        self.stop_evt.set()
+
+    def running(self) -> bool:
+        return bool(self.thread and self.thread.is_alive())
+
+    # ------------------------------------------------------------ 진입
+    def _main(self):
+        self.done = self.skipped = self.clip_no = 0
+        t0 = time.time()
+        result, msg = "alert", ""
+        try:
+            self.scr = Screen()
+            result = self._run()
+        except Stopped:
+            result = "stop"
+        except Alert as e:
+            msg = str(e)
+        except Exception as e:  # noqa: BLE001
+            log.error("예상 못 한 오류\n%s", traceback.format_exc())
+            msg = f"프로그램 내부 오류: {type(e).__name__}: {e}\n(로그 파일에 자세한 내용이 있습니다)"
+        el = time.time() - t0
+        log.info("끝: %s 완료 %d 건너뜀 %d %.1fs %s", result, self.done, self.skipped, el, msg.replace("\n", " "))
+        self.ui("done", result=result, msg=msg, done=self.done, skipped=self.skipped, elapsed=el)
+
+    def status(self, text):
+        self.ui("status", text=text)
+
+    # ------------------------------------------------------------ 창
+    def resolve_main(self) -> int:
+        best, area = 0, 0
+        for w in win.list_windows(RPROC):
+            if w.cls == "#32770" or "Neat Video" in w.title or w.title == "Confirm":
+                continue
+            x, y, ww, hh = win.vis_rect(w.hwnd)
+            if ww * hh > area:
+                best, area = w.hwnd, ww * hh
+        return best
+
+    def neat_main(self) -> int:
+        for w in win.list_windows(RPROC):
+            if "Neat Video" in w.title and w.cls != "#32770":
+                return w.hwnd
+        return 0
+
+    def msgbox(self):
+        for w in win.list_windows(RPROC):
+            if w.cls == "#32770":
+                return w
+        return None
+
+    def confirm(self) -> int:
+        for w in win.list_windows(RPROC):
+            if w.title.strip() == "Confirm" and w.cls != "#32770":
+                return w.hwnd
+        return 0
+
+    def k_of(self, hwnd) -> float:
+        return win.window_dpi(hwnd) / 192
+
+    # ------------------------------------------------------------ 감시
+    def health(self, unknown: bool = False, allow=()):
+        main = self.resolve_main()
+        if not main:
+            raise Alert("DaVinci Resolve 가 꺼졌습니다 (크래시 가능성).")
+        if win.is_hung(main):
+            if not self._hung_since:
+                self._hung_since = time.time()
+            elif time.time() - self._hung_since > T_HUNG:
+                raise Alert(f"DaVinci Resolve 가 {T_HUNG}초 이상 응답하지 않습니다.")
+        else:
+            self._hung_since = 0
+        mb = self.msgbox()
+        if mb:
+            self.handle_msgbox(mb)
+        if unknown:
+            h = self.unknown_window(allow)
+            if h:
+                if not self._odd_since:
+                    self._odd_since = time.time()
+                elif time.time() - self._odd_since > 1.0:
+                    raise Alert(f"클립 #{self.clip_no}: 처음 보는 창이 떴습니다: '{h.title or '(제목 없음)'}'")
+            else:
+                self._odd_since = 0
+
+    def unknown_window(self, allow=()):
+        for w in win.list_windows(RPROC):
+            if w.hwnd in self.base_wins or w.hwnd in allow:
+                continue
+            x, y, ww, hh = win.vis_rect(w.hwnd)
+            k = self.k_of(w.hwnd)
+            if ww < 400 * k or hh < 120 * k:          # 툴팁 같은 작은 창은 무시
+                continue
+            return w
+        return None
+
+    def handle_msgbox(self, mb):
+        text, buttons = win.dialog_parts(mb.hwnd)
+        log.info("메시지 상자 [%s] %s", mb.title, text)
+        if "internal error" in text.lower():
+            if buttons:
+                win.press_button(buttons[0])
+            end = time.time() + 3
+            while win.is_window(mb.hwnd) and time.time() < end:
+                time.sleep(0.05)
+            n = self.neat_main()
+            if n:
+                win.close_window(n)
+                time.sleep(0.5)
+            saved = False
+            if self.link:
+                try:
+                    saved = self.link.save()
+                except Exception:  # noqa: BLE001
+                    saved = False
+            raise Alert(f"Neat Video Internal Error (클립 #{self.clip_no})\n"
+                        f"확인을 눌렀고 프로젝트를 {'저장했습니다' if saved else '저장하지 못했습니다'}.\n"
+                        f"다빈치를 껐다 켠 뒤 이 클립부터 다시 시작하세요.")
+        raise Alert(f"클립 #{self.clip_no}: 처음 보는 오류창 [{mb.title}] {text}")
+
+    def check_stop(self):
+        if self.stop_evt.is_set():
+            raise Stopped()
+
+    def wait_pause(self):
+        if self.pause and not self.stop_evt.is_set():
+            self.status("일시정지됨 · 재개를 누르세요")
+            while self.pause and not self.stop_evt.is_set():
+                time.sleep(0.1)
+        self.check_stop()
+
+    # ------------------------------------------------------------ 화면
+    def grab_win(self, hwnd):
+        x, y, w, h = win.vis_rect(hwnd)
+        return self.scr.gray(x, y, w, h), (x, y)
+
+    def find_in(self, name, hwnd, near=None, pad=80):
+        """창 안에서 찾기. near(지난 위치)가 있으면 그 주변부터."""
+        k = self.k_of(hwnd)
+        t = self.tpl.get(name, round(192 * k))
+        if near is not None:
+            p = round(pad * k)
+            wx, wy, ww, wh = win.vis_rect(hwnd)
+            x1, y1 = max(wx, near.x - p), max(wy, near.y - p)
+            x2, y2 = min(wx + ww, near.x + near.w + p), min(wy + wh, near.y + near.h + p)
+            if x2 > x1 and y2 > y1:
+                g = self.scr.gray(x1, y1, x2 - x1, y2 - y1)
+                b = find(g, t, THRESH[name], (x1, y1))
+                if b:
+                    return b
+        g, off = self.grab_win(hwnd)
+        return find(g, t, THRESH[name], off)
+
+    def bright_at(self, cx, cy, hw, hh) -> int:
+        return max_bright(self.scr.gray(cx - hw, cy - hh, 2 * hw, 2 * hh))
+
+    def save_debug(self, tag) -> str:
+        try:
+            vx, vy, vw, vh = win.virtual_screen()
+            img = self.scr.bgr(vx, vy, vw, vh)
+            d = os.path.join(app_dir(), "debug")
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, f"{tag}_{time.strftime('%H%M%S')}.png")
+            cv2.imwrite(p, img)
+            return p
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def click(self, x, y):
+        self.dodge(x, y)
+        win.click(int(x), int(y))
+
+    def dodge(self, x, y):
+        """클릭 지점이 오버레이에 가려지면 오버레이를 반대편 구석으로."""
+        h = self.overlay_hwnd
+        if not h or not win.is_window(h):
+            return
+        ox, oy, ow, oh = win.vis_rect(h)
+        if not (ox - 10 <= x <= ox + ow + 10 and oy - 10 <= y <= oy + oh + 10):
+            return
+        vx, vy, vw, vh = win.virtual_screen()
+        nx = vx + 24 if x > vx + vw / 2 else vx + vw - ow - 24
+        ny = vy + 24 if y > vy + vh / 2 else vy + vh - oh - 80
+        win.move_window(h, nx, ny)
+        time.sleep(0.05)
+
+    # ------------------------------------------------------------ 실행
+    def _run(self) -> str:
+        self._hung_since = 0
+        self._odd_since = 0
+        self.link = None
+        self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
+        if not self.resolve_main():
+            raise Alert("DaVinci Resolve 창을 찾지 못했습니다.")
+
+        try:
+            link = ResolveLink()
+            link.connect()
+            link.ensure_color_page()
+            self.link = link
+            total = link.clip_count()
+            log.info("Resolve API 연결됨 · 클립 %d개", total)
+        except ResolveError as e:
+            raise Alert(str(e))
+
+        nr_box = prep_box = None
+        seen: set[str] = set()
+        while True:
+            self.wait_pause()
+            self.clip_no += 1
+            pre = f"클립 #{self.clip_no}"
+            self.ui("progress", done=self.done, skipped=self.skipped, clip=self.clip_no, total=total)
+            self.health(unknown=True)
+
+            item = self.link.current_item()
+            iid = ResolveLink.item_id(item)
+            if iid in seen:                       # 같은 클립으로 돌아왔으면 끝
+                return "end"
+            seen.add(iid)
+            labels = ResolveLink.labels(item)
+            if labels is not None and "nr" not in labels:
+                log.info("%s %s: NR 노드 없음 → 건너뜀", pre, ResolveLink.item_name(item))
+                self.skipped += 1
+            else:
+                nr_box, prep_box = self.process_clip(pre, nr_box, prep_box)
+                self.done += 1
+                log.info("%s %s: OK", pre, ResolveLink.item_name(item))
+
+            self.check_stop()
+            self.status(f"{pre} · 다음 클립으로 이동")
+            if not self.next_clip(iid):
+                return "end"
+
+    def process_clip(self, pre, nr_box, prep_box):
+        main = self.resolve_main()
+
+        # 1) NR 노드 선택
+        self.status(f"{pre} · NR 노드 선택")
+        box = None
+        end = time.time() + 1.5
+        while time.time() < end and not box:
+            box = self.find_in("nr", main, nr_box)
+            if not box:
+                time.sleep(0.08)
+        if not box:
+            p = self.save_debug("nr")
+            raise Alert(f"{pre}: 노드 에디터에서 'NR' 라벨을 찾지 못했습니다"
+                        + (f"\n화면 저장: {p}" if p else ""))
+        nr_box = box
+        k = self.k_of(main)
+        win.foreground(main)
+        self.click(box.x + round(NR_TO_NODE[0] * k), box.y + round(NR_TO_NODE[1] * k))
+
+        # 2) Prepare Noise Profile (OpenFX 패널이 NR 노드로 바뀔 때까지 재시도)
+        box = None
+        end = time.time() + 2.0
+        while time.time() < end and not box:
+            time.sleep(0.05)
+            box = self.find_in("prep", main, prep_box)
+        if not box:
+            p = self.save_debug("prep")
+            raise Alert(f"{pre}: OpenFX 패널에서 'Prepare Noise Profile' 버튼을 찾지 못했습니다\n"
+                        "(NR 노드에 Neat Video 가 있는지, OpenFX 패널 Settings 탭이 열려 있는지 확인)"
+                        + (f"\n화면 저장: {p}" if p else ""))
+        prep_box = box
+        before = {w.hwnd for w in win.list_windows(RPROC)}
+        self.status(f"{pre} · 프레임 준비 중")
+        self.click(*box.center)
+
+        # 3) Neat 창 대기
+        neat = self.wait_neat(pre, before)
+        au, cc, ap = self.neat_buttons(pre, neat)
+        if self.stop_evt.is_set():
+            self.click(*cc)
+            raise Stopped()
+
+        # 4) Auto Profile
+        self.status(f"{pre} · Auto Profile 진행 중")
+        self.click(*au)
+        self.wait_apply(pre, neat, cc, ap)
+
+        # 5) Apply
+        self.click(*ap)
+        end = time.time() + 30
+        while win.is_window(neat):
+            self.health()
+            if time.time() > end:
+                raise Alert(f"{pre}: Apply 후 Neat 창이 닫히지 않습니다")
+            time.sleep(0.03)
+        return nr_box, prep_box
+
+    def wait_neat(self, pre, before) -> int:
+        t0 = time.time()
+        reacted = False
+        while True:
+            time.sleep(0.04)
+            n = self.neat_main()
+            if n:
+                return n
+            self.health()
+            if not reacted:
+                reacted = any(w.hwnd not in before for w in win.list_windows(RPROC))
+                if not reacted and time.time() - t0 > T_REACT:
+                    raise Alert(f"{pre}: Prepare Noise Profile 클릭에 반응이 없습니다")
+            if time.time() - t0 > T_OPEN:
+                raise Alert(f"{pre}: Neat 창이 열리지 않습니다 ({T_OPEN}초 초과)")
+
+    def neat_buttons(self, pre, neat):
+        t0 = time.time()
+        while True:
+            self.health()
+            if not win.is_window(neat):
+                raise Alert(f"{pre}: Neat 창이 바로 닫혔습니다")
+            x, y, w, h = win.vis_rect(neat)
+            k = self.k_of(neat)
+            au = (x + round(NEAT_AUTO[0] * k), y + round(NEAT_AUTO[1] * k))
+            cc = (x + w - round(NEAT_CANCEL[0] * k), y + h - round(NEAT_CANCEL[1] * k))
+            ap = (x + w - round(NEAT_APPLY[0] * k), y + h - round(NEAT_APPLY[1] * k))
+            if (self.bright_at(*cc, round(26 * k), round(8 * k)) > WHITE
+                    and self.bright_at(*au, round(50 * k), round(9 * k)) > WHITE):
+                return au, cc, ap
+            if time.time() - t0 > 1.2:            # 창 크기가 달라 배치가 다르면 이미지로
+                cb = self.find_in("cancel", neat)
+                ab = self.find_in("auto", neat) if cb else None
+                if cb and ab:
+                    cx, cy = cb.center
+                    return ab.center, (cx, cy), (cx + round(APPLY_FROM_CANCEL * k), cy)
+            if time.time() - t0 > 8:
+                p = self.save_debug("neat")
+                raise Alert(f"{pre}: Neat 창에서 Auto Profile / Cancel 버튼을 찾지 못했습니다"
+                            + (f"\n화면 저장: {p}" if p else ""))
+            time.sleep(0.05)
+
+    def wait_apply(self, pre, neat, cc, ap):
+        """Apply 가 꺼졌다가(진행 중) 다시 켜지면(완료) 끝."""
+        k = self.k_of(neat)
+        t0 = time.time()
+        saw_off = False
+        hits = 0
+        confirms = 0
+        while True:
+            time.sleep(0.05)
+            if self.stop_evt.is_set():
+                if win.is_window(neat):
+                    self.click(*cc)
+                raise Stopped()
+            cf = self.confirm()
+            if cf:
+                confirms += 1
+                if confirms > 3:
+                    raise Alert(f"{pre}: Neat 확인창이 반복해서 뜹니다")
+                self.press_small_area(pre, cf)
+                hits = 0
+                continue
+            self.health(unknown=True, allow={neat})
+            if not win.is_window(neat):
+                raise Alert(f"{pre}: Auto Profile 도중 Neat 창이 사라졌습니다")
+            el = time.time() - t0
+            if el > T_PROFILE:
+                raise Alert(f"{pre}: Auto Profile 이 {T_PROFILE}초 안에 끝나지 않았습니다")
+            on = self.bright_at(*ap, round(30 * k), round(10 * k)) > WHITE
+            if not saw_off:
+                if not on:
+                    saw_off = True
+                elif el > 8:
+                    raise Alert(f"{pre}: Auto Profile 이 시작되지 않았습니다 (Apply 가 계속 켜져 있음)")
+                continue
+            if on and el > 0.3:
+                hits += 1
+                if hits >= 2:
+                    return
+            else:
+                hits = 0
+
+    def press_small_area(self, pre, cf):
+        """'The selected area is small' → Use the small area."""
+        end = time.time() + 2
+        while time.time() < end:
+            b = self.find_in("smallarea", cf)
+            if b:
+                self.click(*b.center)
+                log.info("%s: 작은 영역 확인창 → Use the small area", pre)
+                t = time.time() + 3
+                while win.is_window(cf) and time.time() < t:
+                    time.sleep(0.03)
+                return
+            time.sleep(0.05)
+        p = self.save_debug("confirm")
+        raise Alert(f"{pre}: 확인창에서 'Use the small area' 버튼을 찾지 못했습니다"
+                    + (f"\n화면 저장: {p}" if p else ""))
+
+    def next_clip(self, iid) -> bool:
+        """↓ 를 누르고 선택된 클립이 바뀌었는지 API 로 확인. 안 바뀌면 마지막 클립."""
+        main = self.resolve_main()
+        win.foreground(main)
+        time.sleep(0.02)
+        win.key(win.VK_DOWN, extended=True)
+        t0 = time.time()
+        while time.time() - t0 < T_NEXT:
+            time.sleep(0.04)
+            new = ResolveLink.item_id(self.link.current_item())
+            if new and new != iid:
+                time.sleep(0.08)
+                return True
+        return False

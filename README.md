@@ -1,0 +1,51 @@
+# Neat Auto Profile
+
+DaVinci Resolve 컬러 페이지에서 **Neat Video Auto Profile 을 클립마다 자동으로** 실행하는 Windows 앱.
+
+## 준비 (처음 한 번)
+
+1. **DaVinci Resolve Studio** 환경설정 > 시스템 > 일반 > **외부 스크립트 사용(External scripting using): 로컬(Local)**
+2. 클립마다 Neat Video OFX 가 들어간 노드의 라벨을 **`NR`** 로 지정
+3. 컬러 페이지에 **OpenFX 패널(Settings 탭)** 과 **노드 에디터**가 보이게
+
+## 사용
+
+1. `NeatAutoProfile.exe` 실행 → 화면 오른쪽 위에 오버레이가 뜸 (드래그로 이동, 위치 기억)
+2. 컬러 페이지에서 시작할 클립 선택 → **시작**
+3. 끝까지 자동 진행. **일시정지**(지금 클립 끝나고 멈춤) / **중지**(지금 Neat 창 Cancel 후 멈춤)
+
+실행 중에도 마우스를 쓸 수 있습니다. 클릭하는 순간에만 커서가 이동했다가 원래 자리로 돌아옵니다.
+
+## 클립마다 하는 일
+
+1. 다빈치 API 로 지금 클립에 `NR` 노드가 있는지 확인 (없으면 건너뜀)
+2. 노드 에디터에서 `NR` 라벨을 찾아 그 노드 클릭 (클립마다 위치가 달라도 찾음)
+3. Prepare Noise Profile → Neat 창에서 Auto Profile → Apply
+4. ↓ 로 다음 클립. 다빈치 API 로 선택 클립이 안 바뀌면 마지막 클립 → 끝
+
+## 자동 처리 / 멈춤
+
+| 상황 | 동작 |
+|---|---|
+| "The selected area is small" 확인창 | **Use the small area** 누르고 계속 |
+| Neat **Internal Error** | 확인 누르고 **프로젝트 저장** 후 멈춤 → 다빈치 재시작 후 그 클립부터 다시 |
+| 다빈치 종료 · 90초 이상 무응답 | 알림 후 멈춤 |
+| 처음 보는 창 · 오류창 · 시간 초과 | 알림 후 그 상태로 멈춤 |
+| NR · 버튼을 못 찾음 | 그 순간 화면을 `debug\*.png` 로 저장하고 멈춤 |
+
+로그: exe 옆 `NeatAutoProfile_log.txt`
+
+## 화면 배율
+
+버튼 이미지는 4K · 배율 200% 화면에서 떴습니다. 다른 배율이면 비율에 맞춰 크기를 바꿔 찾습니다.
+
+## 빌드
+
+`main` 에 푸시하면 GitHub Actions 가 `NeatAutoProfile.exe` 를 만듭니다 (Actions 아티팩트).
+`v*` 태그를 푸시하면 Releases 에 exe 가 올라갑니다.
+
+```
+pip install -r requirements-dev.txt
+pytest -q
+pyinstaller packaging/neatauto.spec --noconfirm --clean
+```
