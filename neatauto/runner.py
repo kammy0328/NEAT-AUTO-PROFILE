@@ -117,6 +117,7 @@ class Runner:
     # ------------------------------------------------------------ 진입
     def _main(self):
         self.done = self.skipped = self.clip_no = 0
+        self.times = {}
         t0 = time.time()
         result, msg = "alert", ""
         try:
@@ -137,9 +138,9 @@ class Runner:
         self.ui("status", text=text)
 
     # ------------------------------------------------------------ 창
-    def resolve_main(self) -> int:
+    def resolve_main(self, wins=None) -> int:
         best, area = 0, 0
-        for w in win.list_windows(RPROC):
+        for w in (wins if wins is not None else win.list_windows(RPROC)):
             if w.cls == "#32770" or "Neat Video" in w.title or w.title == "Confirm":
                 continue
             x, y, ww, hh = win.vis_rect(w.hwnd)
@@ -170,7 +171,8 @@ class Runner:
 
     # ------------------------------------------------------------ 감시
     def health(self, unknown: bool = False, allow=()):
-        main = self.resolve_main()
+        wins = win.list_windows(RPROC)
+        main = self.resolve_main(wins)
         if not main:
             raise Alert("DaVinci Resolve 가 꺼졌습니다 (크래시 가능성).")
         if win.is_hung(main):
@@ -180,11 +182,11 @@ class Runner:
                 raise Alert(f"DaVinci Resolve 가 {T_HUNG}초 이상 응답하지 않습니다.")
         else:
             self._hung_since = 0
-        mb = self.msgbox()
+        mb = next((w for w in wins if w.cls == "#32770"), None)
         if mb:
             self.handle_msgbox(mb)
         if unknown:
-            h = self.unknown_window(allow)
+            h = self.unknown_window(allow, wins)
             if h:
                 if not self._odd_since:
                     self._odd_since = time.time()
@@ -193,8 +195,8 @@ class Runner:
             else:
                 self._odd_since = 0
 
-    def unknown_window(self, allow=()):
-        for w in win.list_windows(RPROC):
+    def unknown_window(self, allow=(), wins=None):
+        for w in (wins if wins is not None else win.list_windows(RPROC)):
             if w.hwnd in self.base_wins or w.hwnd in allow:
                 continue
             x, y, ww, hh = win.vis_rect(w.hwnd)
@@ -338,11 +340,26 @@ class Runner:
 
             self.check_stop()
             self.status(f"{pre} · 다음 클립으로 이동")
-            if not self.next_clip(iid):
+            self._t = time.perf_counter()
+            moved = self.next_clip(iid)
+            if moved:
+                self.mark("이동")
+            if self.times:
+                n = max(1, self.done)
+                avg = {k: v / n for k, v in self.times.items()}
+                self.ui("timing", avg=avg)
+                log.info("%s 누적 평균: %s", pre, " · ".join(f"{k} {v:.2f}s" for k, v in avg.items()))
+            if not moved:
                 return "end"
+
+    def mark(self, step):
+        now = time.perf_counter()
+        self.times[step] = self.times.get(step, 0) + now - self._t
+        self._t = now
 
     def process_clip(self, pre, nr_box, prep_box):
         main = self.resolve_main()
+        self._t = time.perf_counter()
 
         # 1) NR 노드 선택
         self.status(f"{pre} · NR 노드 선택")
@@ -365,7 +382,7 @@ class Runner:
         box = None
         end = time.time() + 2.0
         while time.time() < end and not box:
-            time.sleep(0.05)
+            time.sleep(0.03)
             box = self.find_in("prep", main, prep_box)
         if not box:
             p = self.save_debug("prep")
@@ -374,12 +391,14 @@ class Runner:
                         + (f"\n화면 저장: {p}" if p else ""))
         prep_box = box
         before = {w.hwnd for w in win.list_windows(RPROC)}
+        self.mark("선택")
         self.status(f"{pre} · 프레임 준비 중")
         self.click(*box.center)
 
         # 3) Neat 창 대기
         neat = self.wait_neat(pre, before)
         au, cc, ap = self.neat_buttons(pre, neat)
+        self.mark("준비")
         if self.stop_evt.is_set():
             self.click(*cc)
             raise Stopped()
@@ -388,6 +407,7 @@ class Runner:
         self.status(f"{pre} · Auto Profile 진행 중")
         self.click(*au)
         self.wait_apply(pre, neat, cc, ap)
+        self.mark("프로파일")
 
         # 5) Apply
         self.click(*ap)
@@ -396,14 +416,15 @@ class Runner:
             self.health()
             if time.time() > end:
                 raise Alert(f"{pre}: Apply 후 Neat 창이 닫히지 않습니다")
-            time.sleep(0.03)
+            time.sleep(0.02)
+        self.mark("적용")
         return nr_box, prep_box
 
     def wait_neat(self, pre, before) -> int:
         t0 = time.time()
         reacted = False
         while True:
-            time.sleep(0.04)
+            time.sleep(0.025)
             n = self.neat_main()
             if n:
                 return n
@@ -439,7 +460,7 @@ class Runner:
                 p = self.save_debug("neat")
                 raise Alert(f"{pre}: Neat 창에서 Auto Profile / Cancel 버튼을 찾지 못했습니다"
                             + (f"\n화면 저장: {p}" if p else ""))
-            time.sleep(0.05)
+            time.sleep(0.03)
 
     def wait_apply(self, pre, neat, cc, ap):
         """Apply 가 꺼졌다가(진행 중) 다시 켜지면(완료) 끝."""
@@ -449,7 +470,7 @@ class Runner:
         hits = 0
         confirms = 0
         while True:
-            time.sleep(0.05)
+            time.sleep(0.03)
             if self.stop_evt.is_set():
                 if win.is_window(neat):
                     self.click(*cc)
@@ -475,7 +496,7 @@ class Runner:
                 elif el > 8:
                     raise Alert(f"{pre}: Auto Profile 이 시작되지 않았습니다 (Apply 가 계속 켜져 있음)")
                 continue
-            if on and el > 0.3:
+            if on and el > 0.2:
                 hits += 1
                 if hits >= 2:
                     return
@@ -503,13 +524,12 @@ class Runner:
         """↓ 를 누르고 선택된 클립이 바뀌었는지 API 로 확인. 안 바뀌면 마지막 클립."""
         main = self.resolve_main()
         win.foreground(main)
-        time.sleep(0.02)
         win.key(win.VK_DOWN, extended=True)
         t0 = time.time()
         while time.time() - t0 < T_NEXT:
-            time.sleep(0.04)
+            time.sleep(0.02)
             new = ResolveLink.item_id(self.link.current_item())
             if new and new != iid:
-                time.sleep(0.08)
+                time.sleep(0.05)
                 return True
         return False

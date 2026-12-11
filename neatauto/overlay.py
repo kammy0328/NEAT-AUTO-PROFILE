@@ -60,6 +60,8 @@ class Overlay:
         self.bar.pack(fill="x", pady=(2, 2))
         self.info = tk.Label(self.frame, text="", bg=BG, fg="#9A9A9A", font=(FONT, 8), anchor="w")
         self.info.pack(fill="x")
+        self.timing = tk.Label(self.frame, text="", bg=BG, fg="#7A7A82", font=(FONT, 8), anchor="w")
+        self.timing.pack(fill="x")
 
         row = tk.Frame(self.frame, bg=BG)
         row.pack(fill="x", pady=(8, 0))
@@ -77,7 +79,7 @@ class Overlay:
                              bg=BG, fg="#5E5E66", font=(FONT, 8), justify="left", anchor="w")
         self.help.pack(fill="x", pady=(10, 0))
 
-        for wdg in (self.frame, top, self.title, self.status, self.info, self.help, row, row2):
+        for wdg in (self.frame, top, self.title, self.status, self.info, self.timing, self.help, row, row2):
             wdg.bind("<ButtonPress-1>", self._drag_start)
             wdg.bind("<B1-Motion>", self._drag_move)
             wdg.bind("<ButtonRelease-1>", lambda e: self._save())
@@ -140,7 +142,7 @@ class Overlay:
             pass
 
     def _bg(self, color):
-        for wdg in (self.root, self.frame, self.title, self.status, self.info, self.help,
+        for wdg in (self.root, self.frame, self.title, self.status, self.info, self.timing, self.help,
                     self.close_btn, self.title.master, self.b_start.master, self.b_off.master):
             wdg.configure(bg=color)
 
@@ -159,6 +161,7 @@ class Overlay:
         self._set(self.b_start, False)
         self._set(self.b_pause, True)
         self._set(self.b_stop, True)
+        self.timing.configure(text="")
         self._set(self.b_off, False)
         self._set(self.b_on, False)
         self._draw_bar(0)
@@ -212,6 +215,9 @@ class Overlay:
                         self._draw_bar((d["clip"] - 1) / self._total)
                 elif kind == "done":
                     self._finish(d)
+                elif kind == "timing":
+                    self.timing.configure(text="클립당 평균  " + "  ·  ".join(
+                        f"{k} {v:.1f}s" for k, v in d["avg"].items()))
                 elif kind == "toggled":
                     self._set(self.b_start, True, accent=True)
                     self._set(self.b_off, True)
