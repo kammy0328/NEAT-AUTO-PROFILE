@@ -10,7 +10,7 @@ import queue
 import tkinter as tk
 
 from . import win
-from .runner import Runner, app_dir
+from .runner import Runner, app_dir, read_resume
 
 BG, BG_ALERT = "#18181B", "#4A1A1E"
 FG, DIM, ACCENT = "#E6E6E6", "#8A8A8A", "#6EC1FF"
@@ -23,7 +23,7 @@ def _settings_path() -> str:
 
 
 class Overlay:
-    def __init__(self):
+    def __init__(self, resume: bool = False):
         self.root = tk.Tk()
         self.q: queue.Queue = queue.Queue()
         self.runner = Runner(lambda kind, **d: self.q.put((kind, d)))
@@ -115,6 +115,17 @@ class Overlay:
         r.after(100, self._poll)
         self._total = 0
         self._t_start = 0.0
+        if resume:
+            r = read_resume()
+            if r:
+                o = r.get("options", {})
+                self.only_new.set(o.get("only_new", True))
+                self.add_missing.set(o.get("add_missing", True))
+                self.smart.set(o.get("smart", True))
+                self.runner.resume = r
+                self.status.configure(text=f"다빈치 재시작 후 이어서 진행 ({r.get('reason', '')})")
+                r_ = self.root
+                r_.after(800, self.on_start)
 
     # ------------------------------------------------------------ 위젯
     def _btn(self, parent, text, cmd):
@@ -261,6 +272,8 @@ class Overlay:
                         self._draw_bar((d["clip"] - 1) / self._total)
                 elif kind == "done":
                     self._finish(d)
+                elif kind == "relaunch":
+                    self._relaunch()
                 elif kind == "timing":
                     self.timing.configure(text="클립당 평균  " + "  ·  ".join(
                         f"{k} {v:.1f}s" for k, v in d["avg"].items()))
@@ -303,6 +316,22 @@ class Overlay:
             self._bg(BG_ALERT)
             self.status.configure(text="⚠ 멈춤: " + d["msg"].replace("\n", " "))
             self.notice("Neat Auto Profile · 멈춤", f"{d['msg']}\n\n(이번 실행에서 {d['done']}개 완료)")
+
+    def _relaunch(self):
+        """다빈치를 다시 켠 뒤 앱도 새로 실행해서 이어간다 (이전 다빈치 연결이 남지 않게)."""
+        import os
+        import subprocess
+        import sys
+        self._save()
+        self.status.configure(text="다빈치 재시작됨 · 앱을 다시 실행해서 이어갑니다")
+        self.root.update()
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--resume"]
+        else:
+            cmd = [sys.executable, "-m", "neatauto", "--resume"]
+        subprocess.Popen(cmd, cwd=app_dir(), close_fds=True,
+                         creationflags=0x00000008 | 0x00000200 if sys.platform == "win32" else 0)
+        self.root.after(300, lambda: os._exit(0))
 
     def notice(self, title, text):
         """소리 없는 알림 창 (Windows 경고창은 경고음이 나서 직접 만든다)."""

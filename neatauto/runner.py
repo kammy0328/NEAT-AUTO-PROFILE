@@ -53,6 +53,39 @@ def _safe(fn):
         pass
 
 
+class Relaunch(Exception):
+    """다빈치를 다시 켰고, 앱도 새로 실행해서 이어가야 함."""
+
+
+def resume_path() -> str:
+    return os.path.join(app_dir(), "NeatAutoProfile_resume.json")
+
+
+def write_resume(data: dict):
+    import json
+    with open(resume_path(), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+
+
+def read_resume() -> dict | None:
+    import json
+    try:
+        with open(resume_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        if time.time() - float(d.get("time", 0)) > 3600:   # 오래된 건 무시
+            return None
+        return d
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clear_resume():
+    try:
+        os.remove(resume_path())
+    except OSError:
+        pass
+
+
 class Alert(Exception):
     pass
 
@@ -83,6 +116,7 @@ class Runner:
         self.clip_no = 0
         self.scale = None
         self.neat_k = None
+        self.resume = None          # 다빈치 재시작 후 이어가기 (resume.json 내용)
         self.only_new = True        # Tan 클립(이미 처리) 건너뛰기
         self.add_missing = True     # NR 노드가 없으면 맨 앞에 추가
         self.smart = True           # 검은 화면 건너뛰기 · 밝고 노이즈 많은 프레임에서 프로파일
@@ -249,6 +283,10 @@ class Runner:
         try:
             self.scr = Screen()
             result = self._run()
+        except Relaunch:
+            log.info("앱 새로 실행 → 이어서")
+            self.ui("relaunch")
+            return
         except Stopped:
             result = "stop"
         except Alert as e:
@@ -458,6 +496,8 @@ class Runner:
         self._odd_since = 0
         self.link = None
         self.restarts = 0
+        if self.resume:
+            self.resume_after_restart(self.resume)
         self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
         main = self.resolve_main()
         if not main:
@@ -573,6 +613,63 @@ class Runner:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def connect_wait(self, total: float = 300) -> ResolveLink:
+        """다빈치가 뜨고 스크립트 API 가 응답할 때까지. 한 번의 연결 시도가 멈춰도 계속 기다리지 않는다."""
+        end = time.time() + total
+        while time.time() < end:
+            self.check_stop()
+            box: dict = {}
+
+            def attempt():
+                try:
+                    cand = ResolveLink()
+                    cand.resolve = load_resolve()
+                    if cand.alive() and cand.project():
+                        box["link"] = cand
+                except Exception as e:  # noqa: BLE001
+                    box["err"] = e
+
+            th = threading.Thread(target=attempt, daemon=True)
+            th.start()
+            th.join(20)
+            if "link" in box:
+                return box["link"]
+            time.sleep(2)
+        raise Alert("다빈치를 다시 켰지만 5분 안에 스크립트 연결이 되지 않았습니다.")
+
+    def resume_after_restart(self, r: dict):
+        """새로 실행된 앱: 다빈치 연결 → 같은 프로젝트 · 타임라인 · 컬러 페이지 → 그 클립으로."""
+        self.restarts = int(r.get("restarts", 0))
+        self.status(f"다빈치 재시작 후 이어가기 · 연결 대기 ({r.get('reason', '')})")
+        log.info("이어가기: %s", {k: v for k, v in r.items() if k != "ctx"})
+        link = self.connect_wait()
+        log.info("이어가기: API 연결됨")
+        try:
+            link.reopen(r["ctx"])
+        except ResolveError as e:
+            raise Alert(f"다빈치 재시작 후 {e}")
+        end = time.time() + 120
+        m = 0
+        while time.time() < end:
+            m = self.resolve_main()
+            if m and not win.is_hung(m):
+                break
+            time.sleep(0.5)
+        time.sleep(3)
+        if m:
+            log.info("이어가기: 다빈치 맨 앞으로 %s", win.bring_to_front(m))
+            time.sleep(0.5)
+        start, iid = r.get("start"), r.get("iid")
+        if start is not None:
+            for _ in range(5):
+                ok, tc, actual = link.goto_frame(int(start))
+                time.sleep(0.4)
+                if ResolveLink.item_id(link.current_item()) == iid:
+                    break
+            log.info("이어가기: 클립 위치 %s (지금 %s)", tc, link.current_tc())
+        clear_resume()
+        self.resume = None
+
     # ------------------------------------------------------------ 다빈치 재시작
     def restart(self, reason: str, start, iid):
         self.restarts += 1
@@ -607,55 +704,15 @@ class Runner:
         log.info("재시작: 종료됨 (남은 프로세스 %s)", win.process_ids(RPROC))
         time.sleep(2)
 
-        # 2) 켜기 → API 연결될 때까지
+        # 2) 켜기. API 연결은 이 프로세스에서 다시 하면 이전 다빈치에 묶여 붙지 않는 경우가 있어서
+        #    앱을 새로 실행해 이어서 진행한다 (resume.json 에 이어갈 자리를 남김)
         self.status(f"다빈치 재시작 중 ({reason}) · 실행")
         win.launch(exe)
-        log.info("재시작: 실행 %s", exe)
-        link = None
-        end = time.time() + 300
-        while time.time() < end:
-            self.check_stop()
-            time.sleep(2)
-            try:
-                cand = ResolveLink()
-                cand.resolve = load_resolve()
-                if cand.alive():
-                    link = cand
-                    break
-            except ResolveError:
-                continue
-        if link is None:
-            raise Alert(f"{reason}\n다빈치를 다시 켰지만 5분 안에 연결되지 않았습니다.")
-        log.info("재시작: API 연결됨")
-
-        # 3) 같은 프로젝트 · 타임라인 · 컬러 페이지 · 그 클립으로
-        self.status(f"다빈치 재시작 중 ({reason}) · 프로젝트 열기")
-        try:
-            link.reopen(self.ctx)
-        except ResolveError as e:
-            raise Alert(f"{reason}\n재시작 후 {e}")
-        self.link = link
-        end = time.time() + 120                     # 메인 창이 뜨고 응답할 때까지
-        m = 0
-        while time.time() < end:
-            m = self.resolve_main()
-            if m and not win.is_hung(m):
-                break
-            time.sleep(0.5)
-        time.sleep(3)
-        if m:
-            log.info("재시작: 다빈치 맨 앞으로 %s", win.bring_to_front(m))
-            time.sleep(0.5)
-        if start is not None:
-            for _ in range(3):
-                link.goto_frame(start)
-                time.sleep(0.5)
-                if ResolveLink.item_id(link.current_item()) == iid:
-                    break
-        self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
-        self.boxes = [None, None]
-        self._hung_since = self._odd_since = 0
-        log.info("다빈치 재시작 완료 → 클립 %s 부터 이어서", iid)
+        log.info("재시작: 실행 %s → 앱도 새로 실행해서 이어감", exe)
+        write_resume({"ctx": self.ctx, "start": start, "iid": iid, "restarts": self.restarts,
+                      "options": {"only_new": True, "add_missing": self.add_missing, "smart": self.smart},
+                      "reason": reason, "time": time.time()})
+        raise Relaunch()
 
     def adjust_on(self, prep_box) -> bool:
         """Prepare 버튼 아래 'Adjust Filter Settings' 가 켜져 있으면 프로파일이 적용된 것 (꺼짐 ~83, 켜짐 ~146)."""
@@ -823,13 +880,23 @@ class Runner:
         return None
 
     def find_prep(self, pre, main, prep_box, soft=False):
-        """OpenFX 패널의 Prepare Noise Profile 버튼 (패널이 선택한 노드로 바뀔 때까지 재시도)."""
+        """OpenFX 패널의 Prepare Noise Profile 버튼 (패널이 선택한 노드로 바뀔 때까지 재시도).
+        못 찾으면 OpenFX 패널이 Library 탭일 수 있어서 Settings 탭을 누르고 다시 찾는다 (다빈치 재시작 직후 등)."""
         box = None
-        end = time.time() + (1.0 if soft else 2.0 if prep_box else 5)
-        while time.time() < end and not box:
-            time.sleep(0.03)
-            self.front(main)
-            box = self.find_in("prep", main, prep_box)
+        for tab_try in range(2):
+            end = time.time() + (1.0 if soft else 2.0 if prep_box else 5)
+            while time.time() < end and not box:
+                time.sleep(0.03)
+                self.front(main)
+                box = self.find_in("prep", main, prep_box)
+            if box or tab_try == 1:
+                break
+            st = self.find_in("settings", main)
+            if not st:
+                break
+            log.info("%s: OpenFX 패널 Settings 탭 클릭", pre)
+            self.click(*st.center)
+            time.sleep(0.4)
         if not box and soft:
             return None
         if not box:

@@ -99,3 +99,13 @@ def test_context_and_reopen():
     link2.resolve = r2
     link2.reopen(ctx)
     assert pm2.loaded is proj2 and proj2.cur.GetName() == "MV_cut" and r2.page == "color"
+
+
+def test_resume_file_roundtrip(tmp_path, monkeypatch):
+    from neatauto import runner
+    monkeypatch.setattr(runner, "app_dir", lambda: str(tmp_path))
+    runner.write_resume({"ctx": {"project": "p"}, "start": 10, "iid": "x", "restarts": 1, "time": __import__("time").time()})
+    r = runner.read_resume()
+    assert r["start"] == 10 and r["restarts"] == 1
+    runner.clear_resume()
+    assert runner.read_resume() is None

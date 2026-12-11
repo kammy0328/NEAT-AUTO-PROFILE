@@ -62,7 +62,8 @@ NR 노드가 있는 클립에서 시작해야 합니다 (복사할 원본이 필
 |---|---|
 | "The selected area is small" 확인창 | **Use the small area** 누르고 계속 |
 | "cannot automatically find a large uniform area" 확인창 | **Continue building profile** 누르고 계속 |
-| Neat **Internal Error** | 확인 → 프로젝트 저장 → **다빈치 자동 재시작** → 같은 프로젝트 · 타임라인 · 클립에서 이어서 |
+| Neat **Internal Error** | 확인 → 프로젝트 저장 → **다빈치 자동 재시작** → 앱도 새로 실행 → 같은 프로젝트 · 타임라인 · 클립에서 이어서 |
+| 재시작 후 OpenFX 패널이 Library 탭 | Settings 탭을 눌러서 계속 |
 | 다빈치 크래시 · 90초 이상 무응답 | **다빈치 자동 재시작** 후 이어서 (마지막 저장 이후 작업은 Tan 표시도 없어서 다시 처리) |
 | 재시작이 3번을 넘김 | 알림 후 멈춤 |
 | 처음 보는 창 · 오류창 · 시간 초과 | 알림 후 그 상태로 멈춤 |
