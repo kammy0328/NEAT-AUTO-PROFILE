@@ -10,7 +10,7 @@ import queue
 import tkinter as tk
 
 from . import win
-from .runner import Runner, app_dir, read_resume
+from .runner import Runner, app_dir, read_resume, spawn_self
 
 BG, BG_ALERT = "#18181B", "#4A1A1E"
 FG, DIM, ACCENT = "#E6E6E6", "#8A8A8A", "#6EC1FF"
@@ -320,17 +320,10 @@ class Overlay:
     def _relaunch(self):
         """다빈치를 다시 켠 뒤 앱도 새로 실행해서 이어간다 (이전 다빈치 연결이 남지 않게)."""
         import os
-        import subprocess
-        import sys
         self._save()
         self.status.configure(text="다빈치 재시작됨 · 앱을 다시 실행해서 이어갑니다")
         self.root.update()
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--resume"]
-        else:
-            cmd = [sys.executable, "-m", "neatauto", "--resume"]
-        subprocess.Popen(cmd, cwd=app_dir(), close_fds=True,
-                         creationflags=0x00000008 | 0x00000200 if sys.platform == "win32" else 0)
+        spawn_self(["--resume"])
         self.root.after(300, lambda: os._exit(0))
 
     def notice(self, title, text):

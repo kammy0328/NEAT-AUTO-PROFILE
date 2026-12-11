@@ -26,6 +26,21 @@ def main():
     from . import __version__, win
     from .runner import app_dir
 
+    # 빌드 확인용: exe 가 자기 자신을 다시 실행하고 바로 끝나도 새 프로세스가 정상으로 뜨는지
+    if "--selftest-relaunch" in sys.argv:
+        from .runner import spawn_self
+        spawn_self(["--selftest-child", sys.argv[-1]])
+        os._exit(0)
+    if "--selftest-child" in sys.argv:
+        import time
+        time.sleep(3)                            # 부모가 끝나고 임시 폴더를 지운 뒤에도
+        from . import analysis, overlay, runner, vision   # 모듈 · 템플릿을 읽을 수 있어야 함
+        _ = (analysis.Job, overlay.Overlay, runner.Runner)
+        vision.Templates().raw("nr")
+        with open(sys.argv[-1], "w", encoding="utf-8") as f:
+            f.write("ok")
+        return
+
     win.set_dpi_aware()
     logging.basicConfig(
         filename=os.path.join(app_dir(), "NeatAutoProfile_log.txt"), encoding="utf-8",

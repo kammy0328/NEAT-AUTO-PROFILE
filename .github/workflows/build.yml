@@ -23,6 +23,14 @@ jobs:
         run: python -m pytest -q
       - name: Build exe
         run: python -m PyInstaller packaging/neatauto.spec --noconfirm --clean
+      - name: Relaunch self-test (재시작 후 앱 다시 실행)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "relaunch_ok.txt"
+          Start-Process -FilePath "dist\NeatAutoProfile.exe" -ArgumentList "--selftest-relaunch", "`"$out`"" -Wait
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $out); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path $out)) { throw "다시 실행된 앱이 정상으로 뜨지 않았습니다" }
+          Get-Content $out
       - uses: actions/upload-artifact@v4
         with:
           name: NeatAutoProfile-windows

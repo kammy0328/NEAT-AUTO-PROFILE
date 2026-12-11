@@ -57,6 +57,20 @@ class Relaunch(Exception):
     """다빈치를 다시 켰고, 앱도 새로 실행해서 이어가야 함."""
 
 
+def spawn_self(args: list[str]):
+    """이 앱을 새 프로세스로 다시 실행. PyInstaller exe 는 이전 프로세스의 임시 폴더(_MEI…) 정보를 물려받으면
+    이전 앱이 끝나며 그 폴더를 지울 때 'No such file' 로 죽으므로, 깨끗한 환경으로 실행한다."""
+    import subprocess
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, *args]
+    else:
+        cmd = [sys.executable, "-m", "neatauto", *args]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0   # DETACHED | NEW_PROCESS_GROUP
+    subprocess.Popen(cmd, cwd=app_dir(), close_fds=True, env=env, creationflags=flags)
+
+
 def resume_path() -> str:
     return os.path.join(app_dir(), "NeatAutoProfile_resume.json")
 
