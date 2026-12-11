@@ -131,6 +131,37 @@ class ResolveLink:
             total += len(_call(tl, "GetItemListInTrack", "video", t, default=[]) or [])
         return total
 
+    def items(self) -> list:
+        """현재 타임라인의 켜진 비디오 트랙 클립 전부."""
+        tl = self.timeline()
+        out = []
+        for t in range(1, int(_call(tl, "GetTrackCount", "video", default=0) or 0) + 1):
+            if _call(tl, "GetIsTrackEnabled", "video", t, default=True) is False:
+                continue
+            out += list(_call(tl, "GetItemListInTrack", "video", t, default=[]) or [])
+        return out
+
+    def set_label_enabled(self, label: str, enabled: bool, progress=None) -> dict:
+        """라벨이 label 인 노드를 모든 클립에서 켜거나 끈다 (대소문자 무시, 한 클립에 여러 개면 전부).
+        Graph.SetNodeEnabled 는 Resolve 19 부터 있다."""
+        want = label.strip().lower()
+        items = self.items()
+        res = {"changed": 0, "missing": 0, "failed": 0, "total": len(items)}
+        for n, item in enumerate(items, 1):
+            graph = _call(item, "GetNodeGraph")
+            labels = self.labels(item) or []
+            idx = [i + 1 for i, lb in enumerate(labels) if lb == want]
+            if not idx:
+                res["missing"] += 1
+            elif not graph or not hasattr(graph, "SetNodeEnabled"):
+                res["failed"] += 1
+            else:
+                ok = all(bool(_call(graph, "SetNodeEnabled", i, bool(enabled), default=False)) for i in idx)
+                res["changed" if ok else "failed"] += 1
+            if progress:
+                progress(n, len(items))
+        return res
+
     def save(self) -> bool:
         pm = _call(self.resolve, "GetProjectManager")
         return bool(_call(pm, "SaveProject", default=False))

@@ -67,12 +67,17 @@ class Overlay:
         self.b_pause = self._btn(row, "일시정지", self.on_pause)
         self.b_stop = self._btn(row, "중지", self.on_stop)
 
+        row2 = tk.Frame(self.frame, bg=BG)
+        row2.pack(fill="x", pady=(6, 0))
+        self.b_off = self._btn(row2, "NR 전부 끄기", lambda: self.on_toggle(False))
+        self.b_on = self._btn(row2, "NR 전부 켜기", lambda: self.on_toggle(True))
+
         self.help = tk.Label(self.frame, text="실행 중에도 마우스 사용 가능 (Resolve 창 위 작업만 피해주세요)\n"
                                               "OpenFX 패널과 노드 에디터의 NR 노드가 화면에 보여야 합니다",
                              bg=BG, fg="#5E5E66", font=(FONT, 8), justify="left", anchor="w")
         self.help.pack(fill="x", pady=(10, 0))
 
-        for wdg in (self.frame, top, self.title, self.status, self.info, self.help, row):
+        for wdg in (self.frame, top, self.title, self.status, self.info, self.help, row, row2):
             wdg.bind("<ButtonPress-1>", self._drag_start)
             wdg.bind("<B1-Motion>", self._drag_move)
             wdg.bind("<ButtonRelease-1>", lambda e: self._save())
@@ -80,6 +85,8 @@ class Overlay:
         self._set(self.b_start, True, accent=True)
         self._set(self.b_pause, False)
         self._set(self.b_stop, False)
+        self._set(self.b_off, True)
+        self._set(self.b_on, True)
 
         r.update_idletasks()
         self._place()
@@ -134,7 +141,7 @@ class Overlay:
 
     def _bg(self, color):
         for wdg in (self.root, self.frame, self.title, self.status, self.info, self.help,
-                    self.close_btn, self.title.master, self.b_start.master):
+                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master):
             wdg.configure(bg=color)
 
     def _draw_bar(self, frac):
@@ -152,9 +159,20 @@ class Overlay:
         self._set(self.b_start, False)
         self._set(self.b_pause, True)
         self._set(self.b_stop, True)
+        self._set(self.b_off, False)
+        self._set(self.b_on, False)
         self._draw_bar(0)
         self.runner.start()
         self._tick()
+
+    def on_toggle(self, enabled: bool):
+        self._bg(BG)
+        self.info.configure(text="")
+        for b in (self.b_start, self.b_off, self.b_on):
+            self._set(b, False)
+        self._draw_bar(0)
+        self.status.configure(text="Resolve 연결 중…")
+        self.runner.toggle_nr(enabled)
 
     def on_pause(self):
         self.runner.pause = not self.runner.pause
@@ -194,12 +212,23 @@ class Overlay:
                         self._draw_bar((d["clip"] - 1) / self._total)
                 elif kind == "done":
                     self._finish(d)
+                elif kind == "toggled":
+                    self._set(self.b_start, True, accent=True)
+                    self._set(self.b_off, True)
+                    self._set(self.b_on, True)
+                    self._draw_bar(1 if d["ok"] else 0)
+                    self.status.configure(text=d["msg"].replace("\n", " "))
+                    if not d["ok"]:
+                        self._bg(BG_ALERT)
+                        messagebox.showwarning("Neat Auto Profile", d["msg"], parent=self.root)
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
 
     def _finish(self, d):
         self._set(self.b_start, True, accent=True)
+        self._set(self.b_off, True)
+        self._set(self.b_on, True)
         self._set(self.b_pause, False)
         self._set(self.b_stop, False)
         el = int(d["elapsed"])

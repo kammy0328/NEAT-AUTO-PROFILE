@@ -73,6 +73,40 @@ class Runner:
         self.thread = threading.Thread(target=self._main, daemon=True)
         self.thread.start()
 
+    def toggle_nr(self, enabled: bool):
+        """모든 클립의 NR 노드 켜기/끄기 (작업 스레드에서)."""
+        if self.running():
+            return
+        self.stop_evt.clear()
+        self.thread = threading.Thread(target=self._toggle, args=(enabled,), daemon=True)
+        self.thread.start()
+
+    def _toggle(self, enabled: bool):
+        word = "켜기" if enabled else "끄기"
+        try:
+            link = ResolveLink()
+            link.connect()
+            self.status(f"NR 노드 {word} 중…")
+            r = link.set_label_enabled("NR", enabled,
+                                       lambda n, tot: self.ui("progress", clip=n + 1, total=tot, done=0, skipped=0))
+            log.info("NR %s: %s", word, r)
+            if r["failed"] and not r["changed"]:
+                msg = (f"NR 노드 {word}에 실패했습니다.\n"
+                       "노드 켜기/끄기 API 는 DaVinci Resolve 19 이상에서만 됩니다.")
+                self.ui("toggled", ok=False, msg=msg)
+                return
+            msg = f"NR {word} 완료 · {r['changed']}개 클립"
+            if r["missing"]:
+                msg += f" · NR 없는 클립 {r['missing']}개"
+            if r["failed"]:
+                msg += f" · 실패 {r['failed']}개"
+            self.ui("toggled", ok=True, msg=msg)
+        except ResolveError as e:
+            self.ui("toggled", ok=False, msg=str(e))
+        except Exception as e:  # noqa: BLE001
+            log.error("NR %s 오류\n%s", word, traceback.format_exc())
+            self.ui("toggled", ok=False, msg=f"NR {word} 중 오류: {type(e).__name__}: {e}")
+
     def request_stop(self):
         self.pause = False
         self.stop_evt.set()
