@@ -27,12 +27,7 @@ def main():
         level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("neatauto").info("==== 실행 v%s ====", __version__)
     if not _single_instance():
-        import tkinter as tk
-        from tkinter import messagebox
-        r = tk.Tk()
-        r.withdraw()
-        messagebox.showinfo("Neat Auto Profile", "이미 실행 중입니다.")
-        return
+        return                                   # 이미 실행 중 (소리 나는 알림 없이 종료)
     from .overlay import Overlay
     Overlay().run()
 

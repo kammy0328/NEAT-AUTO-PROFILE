@@ -90,3 +90,16 @@ def test_analyzer_get(tmp_path):
     r = an.get("x", 30)
     an.stop()
     assert r is not None and r.ok
+
+
+def test_analyzer_only_reads_ahead_a_few(tmp_path):
+    rng = np.random.default_rng(5)
+    p = tmp_path / "y.mov"
+    _write(p, [_frame(rng, 0.5, 0.02) for _ in range(12)])
+    jobs = [Job(f"j{i}", str(p), 0, 12, 24, f"j{i}") for i in range(8)]
+    an = analysis.Analyzer(jobs)
+    import time
+    time.sleep(2.0)
+    done = set(an.results)
+    an.stop()
+    assert done <= {"j0", "j1", "j2"}                 # 지금(j0) + 다음 2개까지만

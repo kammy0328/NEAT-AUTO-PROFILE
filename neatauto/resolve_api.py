@@ -176,8 +176,12 @@ class ResolveLink:
                 continue
             for item in (_call(tl, "GetItemListInTrack", "video", t, default=[]) or []):
                 mpi = _call(item, "GetMediaPoolItem")
+                if mpi is None:                              # 트랜지션 · 제너레이터 등
+                    continue
                 props = _call(mpi, "GetClipProperty", default={}) or {}
                 path = str(props.get("File Path", "") or "")
+                if not path:
+                    continue
                 try:
                     fps = float(props.get("FPS") or tfps)
                 except (TypeError, ValueError):

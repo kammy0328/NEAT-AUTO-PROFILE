@@ -8,7 +8,6 @@ import json
 import os
 import queue
 import tkinter as tk
-from tkinter import messagebox
 
 from . import win
 from .runner import Runner, app_dir
@@ -257,7 +256,7 @@ class Overlay:
                     self.status.configure(text=d["msg"].replace("\n", " "))
                     if not d["ok"]:
                         self._bg(BG_ALERT)
-                        messagebox.showwarning("Neat Auto Profile", d["msg"], parent=self.root)
+                        self.notice("Neat Auto Profile", d["msg"])
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -279,10 +278,28 @@ class Overlay:
         else:
             self._bg(BG_ALERT)
             self.status.configure(text="⚠ 멈춤: " + d["msg"].replace("\n", " "))
-            win.beep("alert")
-            self.root.attributes("-topmost", True)
-            messagebox.showwarning("Neat Auto Profile · 멈춤",
-                                   f"{d['msg']}\n\n(이번 실행에서 {d['done']}개 완료)", parent=self.root)
+            self.notice("Neat Auto Profile · 멈춤", f"{d['msg']}\n\n(이번 실행에서 {d['done']}개 완료)")
+
+    def notice(self, title, text):
+        """소리 없는 알림 창 (Windows 경고창은 경고음이 나서 직접 만든다)."""
+        w = tk.Toplevel(self.root)
+        w.title(title)
+        w.configure(bg=BG)
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        tk.Label(w, text="⚠  " + title, bg=BG, fg="#FF8A8A", font=(FONT, 10, "bold"), anchor="w").pack(
+            fill="x", padx=18, pady=(14, 6))
+        tk.Label(w, text=text, bg=BG, fg=FG, font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=int(520 * self.root.winfo_fpixels("1i") / 96)).pack(fill="x", padx=18)
+        b = tk.Label(w, text="확인", bg=BTN_ON, fg="#FFFFFF", font=(FONT, 9), width=10, pady=5, cursor="hand2")
+        b.pack(pady=14)
+        b.bind("<Button-1>", lambda e: w.destroy())
+        w.bind("<Return>", lambda e: w.destroy())
+        w.update_idletasks()
+        x = self.root.winfo_screenwidth() // 2 - w.winfo_width() // 2
+        y = self.root.winfo_screenheight() // 2 - w.winfo_height() // 2
+        w.geometry(f"+{x}+{y}")
+        w.focus_force()
 
     def run(self):
         self.root.mainloop()

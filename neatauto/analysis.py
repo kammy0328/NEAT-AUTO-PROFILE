@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import logging
-import queue
 import threading
 from dataclasses import dataclass, field
 
@@ -132,45 +131,63 @@ def analyze(job: Job) -> Result:
 
 # ---------------------------------------------------------------- 미리 분석
 class Analyzer:
-    """클립들을 순서대로 미리 분석해 두는 백그라운드 스레드."""
+    """지금 클립 바로 다음 몇 개만 미리 분석하는 백그라운드 스레드.
+    너무 앞서 읽으면 NAS 대역폭을 다빈치(Neat 프레임 준비)와 나눠 써서 오히려 느려진다."""
+
+    LOOKAHEAD = 2
 
     def __init__(self, jobs: list[Job]):
+        self.order = [j.iid for j in jobs]
         self.jobs = {j.iid: j for j in jobs}
         self.results: dict[str, Result] = {}
-        self._q: queue.Queue = queue.Queue()
-        self._lock = threading.Lock()
+        self._cur = 0
         self._busy: str | None = None
+        self._cv = threading.Condition()
         self._stop = threading.Event()
-        for j in jobs:
-            self._q.put(j)
         self._t = threading.Thread(target=self._loop, daemon=True)
         self._t.start()
 
     def stop(self):
         self._stop.set()
+        with self._cv:
+            self._cv.notify_all()
+
+    def set_current(self, iid: str):
+        """지금 처리 중인 클립을 알려준다 (그 다음부터 미리 읽음)."""
+        with self._cv:
+            if iid in self.jobs:
+                self._cur = self.order.index(iid)
+            self._cv.notify_all()
+
+    def _next_job(self):
+        for i in range(self._cur, min(len(self.order), self._cur + 1 + self.LOOKAHEAD)):
+            iid = self.order[i]
+            if iid not in self.results and iid != self._busy:
+                return self.jobs[iid]
+        return None
 
     def _loop(self):
         while not self._stop.is_set():
-            try:
-                j = self._q.get(timeout=0.5)
-            except queue.Empty:
-                return
-            with self._lock:
-                if j.iid in self.results:
+            with self._cv:
+                j = self._next_job()
+                if j is None:
+                    self._cv.wait(timeout=1.0)
                     continue
                 self._busy = j.iid
             r = analyze(j)
-            with self._lock:
+            with self._cv:
                 self.results.setdefault(j.iid, r)
                 self._busy = None
+                self._cv.notify_all()
             log.info("분석 %s: %s", j.name, _fmt(r))
 
     def get(self, iid: str, timeout: float = 30.0) -> Result | None:
         """결과를 기다린다. 미리 분석 중이 아니면 지금 바로 분석."""
         import time
+        self.set_current(iid)
         end = time.time() + timeout
         while time.time() < end:
-            with self._lock:
+            with self._cv:
                 if iid in self.results:
                     return self.results[iid]
                 busy = self._busy == iid
@@ -179,8 +196,9 @@ class Analyzer:
                 if j is None:
                     return None
                 r = analyze(j)
-                with self._lock:
+                with self._cv:
                     self.results.setdefault(iid, r)
+                    self._cv.notify_all()
                 log.info("분석 %s: %s", j.name, _fmt(r))
                 return r
             time.sleep(0.05)

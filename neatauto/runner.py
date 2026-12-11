@@ -45,6 +45,13 @@ def app_dir() -> str:
     return os.getcwd()
 
 
+def _safe(fn):
+    try:
+        fn()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class Alert(Exception):
     pass
 
@@ -361,8 +368,17 @@ class Runner:
         self.resolve_exe = win.process_path(pid) if pid else ""
 
         try:
-            link = ResolveLink()
-            link.connect()
+            link = None
+            for attempt in range(4):
+                try:
+                    link = ResolveLink()
+                    link.connect()
+                    break
+                except ResolveError:
+                    if attempt == 3:
+                        raise
+                    self.status("Resolve 연결 재시도 중…")
+                    time.sleep(2)
             link.ensure_color_page()
             self.link = link
             self.ctx = link.context()
@@ -399,6 +415,8 @@ class Runner:
                     if iid in seen:                       # 같은 클립으로 돌아왔으면 끝
                         return "end"
                     seen.add(iid)
+                    if self.analyzer:
+                        self.analyzer.set_current(iid)
                     name = ResolveLink.item_name(item)
                     labels = ResolveLink.labels(item)
                     if self.only_new and ResolveLink.clip_color(item) == DONE_COLOR:
@@ -472,11 +490,11 @@ class Runner:
             if "Neat Video" in w.title or w.cls == "#32770":
                 win.close_window(w.hwnd)
         if self.link:
-            try:
-                self.link.quit()
-            except Exception:  # noqa: BLE001
-                pass
-        end = time.time() + 60
+            # API Quit 은 다빈치가 오류 상태면 응답 없이 멈출 수 있어서 별도 스레드로 보내고 기다리지 않는다
+            link = self.link
+            threading.Thread(target=lambda: _safe(link.quit), daemon=True).start()
+        log.info("재시작: 종료 요청")
+        end = time.time() + 20                  # 프로젝트는 이미 저장됨 → 오래 기다리지 않는다
         while win.process_ids(RPROC) and time.time() < end:
             self.check_stop()
             time.sleep(0.5)
@@ -486,11 +504,13 @@ class Runner:
         end = time.time() + 20
         while win.process_ids(RPROC) and time.time() < end:
             time.sleep(0.5)
+        log.info("재시작: 종료됨 (남은 프로세스 %s)", win.process_ids(RPROC))
         time.sleep(2)
 
         # 2) 켜기 → API 연결될 때까지
         self.status(f"다빈치 재시작 중 ({reason}) · 실행")
         win.launch(exe)
+        log.info("재시작: 실행 %s", exe)
         link = None
         end = time.time() + 300
         while time.time() < end:
@@ -506,6 +526,7 @@ class Runner:
                 continue
         if link is None:
             raise Alert(f"{reason}\n다빈치를 다시 켰지만 5분 안에 연결되지 않았습니다.")
+        log.info("재시작: API 연결됨")
 
         # 3) 같은 프로젝트 · 타임라인 · 컬러 페이지 · 그 클립으로
         self.status(f"다빈치 재시작 중 ({reason}) · 프로젝트 열기")
