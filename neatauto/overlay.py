@@ -74,6 +74,12 @@ class Overlay:
                                   command=self._save, bg=BG, fg=FG, activebackground=BG, activeforeground=FG,
                                   selectcolor="#2A2A2E", font=(FONT, 8), anchor="w", highlightthickness=0, bd=0)
         self.chk.pack(fill="x", pady=(8, 0))
+        self.add_missing = tk.BooleanVar(value=self._load().get("add_missing", True))
+        self.chk2 = tk.Checkbutton(self.frame, text="NR 노드가 없으면 맨 앞에 추가 (Shift+S → 붙여넣기)",
+                                   variable=self.add_missing, command=self._save, bg=BG, fg=FG,
+                                   activebackground=BG, activeforeground=FG, selectcolor="#2A2A2E",
+                                   font=(FONT, 8), anchor="w", highlightthickness=0, bd=0)
+        self.chk2.pack(fill="x", pady=(2, 0))
 
         row2 = tk.Frame(self.frame, bg=BG)
         row2.pack(fill="x", pady=(6, 0))
@@ -148,15 +154,17 @@ class Overlay:
         try:
             with open(_settings_path(), "w", encoding="utf-8") as f:
                 json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y(),
-                           "only_new": bool(self.only_new.get())}, f)
+                           "only_new": bool(self.only_new.get()),
+                           "add_missing": bool(self.add_missing.get())}, f)
         except Exception:  # noqa: BLE001
             pass
 
     def _bg(self, color):
         for wdg in (self.root, self.frame, self.title, self.status, self.info, self.timing, self.help,
-                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master, self.chk):
+                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master, self.chk, self.chk2):
             wdg.configure(bg=color)
         self.chk.configure(activebackground=color)
+        self.chk2.configure(activebackground=color)
 
     def _draw_bar(self, frac):
         self.bar.delete("all")
@@ -178,6 +186,7 @@ class Overlay:
         self._set(self.b_on, False)
         self._draw_bar(0)
         self.runner.only_new = bool(self.only_new.get())
+        self.runner.add_missing = bool(self.add_missing.get())
         self.runner.start()
         self._tick()
 

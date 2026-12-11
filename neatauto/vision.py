@@ -15,7 +15,7 @@ import numpy as np
 BASE_DPI = 192  # 템플릿을 뜬 화면 배율 (200%)
 
 # 이름: 통과 점수
-THRESH = {"nr": 0.86, "prep": 0.86, "auto": 0.80, "cancel": 0.80, "smallarea": 0.86}
+THRESH = {"nr": 0.86, "prep": 0.86, "auto": 0.80, "cancel": 0.80, "smallarea": 0.86, "n01": 0.85}
 
 
 def resource_dir() -> str:
@@ -72,6 +72,40 @@ def find(gray: np.ndarray, tmpl: np.ndarray, thresh: float, offset=(0, 0)) -> Bo
     if not np.isfinite(mx) or mx < thresh:
         return None
     return Box(loc[0] + offset[0], loc[1] + offset[1], tmpl.shape[1], tmpl.shape[0], float(mx))
+
+
+def find_all(gray: np.ndarray, tmpl: np.ndarray, thresh: float, offset=(0, 0), limit: int = 20) -> list[Box]:
+    """점수가 thresh 이상인 곳 전부 (겹치는 건 하나로). 점수 높은 순."""
+    if gray is None or gray.shape[0] < tmpl.shape[0] or gray.shape[1] < tmpl.shape[1]:
+        return []
+    r = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+    ys, xs = np.where(r >= thresh)
+    order = np.argsort(-r[ys, xs])
+    out: list[Box] = []
+    gap = max(tmpl.shape) // 2
+    for i in order:
+        x, y = int(xs[i]), int(ys[i])
+        if any(abs(x - b.x + offset[0]) < gap and abs(y - b.y + offset[1]) < gap for b in out):
+            continue
+        out.append(Box(x + offset[0], y + offset[1], tmpl.shape[1], tmpl.shape[0], float(r[y, x])))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def node01(gray: np.ndarray, tmpl: np.ndarray, k: float = 1.0, offset=(0, 0)) -> Box | None:
+    """노드 에디터의 '01' 노드 번호. 숫자 위에 노드 특유의 밝은 줄(썸네일 아래 바)이 있는 것만 인정."""
+    for b in find_all(gray, tmpl, THRESH["n01"], offset):
+        x, y = b.x - offset[0], b.y - offset[1]
+        bar_y, dark_y = y - round(7 * k), y - round(9 * k)
+        x1, x2 = max(0, x - round(8 * k)), min(gray.shape[1], x + round(30 * k))
+        if bar_y < 0 or dark_y < 0 or x2 <= x1:
+            continue
+        bar = float(gray[bar_y, x1:x2].mean())
+        dark = float(gray[dark_y, x1:x2].mean())
+        if 110 <= bar <= 220 and dark < 30:
+            return b
+    return None
 
 
 def max_bright(gray: np.ndarray) -> int:

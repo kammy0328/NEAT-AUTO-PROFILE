@@ -273,6 +273,21 @@ def key(vk: int, extended: bool = False):
 
 
 VK_DOWN = 0x28
+VK_SHIFT, VK_CONTROL = 0x10, 0x11
+
+
+def hotkey(mods: list[int], vk: int):
+    """예: hotkey([VK_SHIFT], ord('S')) → Shift+S"""
+    _need_win()
+    seq = []
+    for m in mods:
+        i = INPUT(); i.type = 1; i.u.ki = KEYBDINPUT(m, 0, 0, 0, 0); seq.append(i)
+    d = INPUT(); d.type = 1; d.u.ki = KEYBDINPUT(vk, 0, 0, 0, 0); seq.append(d)
+    u = INPUT(); u.type = 1; u.u.ki = KEYBDINPUT(vk, 0, 0x0002, 0, 0); seq.append(u)
+    for m in reversed(mods):
+        i = INPUT(); i.type = 1; i.u.ki = KEYBDINPUT(m, 0, 0x0002, 0, 0); seq.append(i)
+    arr = (INPUT * len(seq))(*seq)
+    user32.SendInput(len(seq), arr, ctypes.sizeof(INPUT))
 
 
 # ---------------------------------------------------------------- 메시지 상자 (#32770)

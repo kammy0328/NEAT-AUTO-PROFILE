@@ -23,6 +23,16 @@ DaVinci Resolve 컬러 페이지에서 **Neat Video Auto Profile 을 클립마�
 3. Prepare Noise Profile → Neat 창에서 Auto Profile → Apply
 4. ↓ 로 다음 클립. 다빈치 API 로 선택 클립이 안 바뀌면 마지막 클립 → 끝
 
+## NR 노드가 없는 클립
+
+**NR 노드가 없으면 맨 앞에 추가** (기본 켜짐):
+1. 처음 처리한 NR 노드를 Ctrl+C 로 복사해 둠
+2. NR 없는 클립에서 01 번 노드 선택 → **Shift+S** (앞에 시리얼 노드) → **Ctrl+V**
+3. 다빈치 API 로 노드 수 · 맨 앞 노드의 Neat 를 확인한 뒤 Auto Profile 진행
+
+다른 자리에 라벨 없는 Neat 노드가 이미 있으면 손대지 않고 건너뜁니다.
+NR 노드가 있는 클립에서 시작해야 합니다 (복사할 원본이 필요).
+
 ## 처리 표시 · 이어하기
 
 - 처리한 클립은 **클립 컬러가 Tan** 으로 바뀝니다.

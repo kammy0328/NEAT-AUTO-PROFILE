@@ -139,6 +139,27 @@ class ResolveLink:
             return None
         return [str(_call(target, "GetNodeLabel", i, default="") or "").strip().lower() for i in range(1, int(n) + 1)]
 
+    @staticmethod
+    def neat_nodes(item) -> list[int] | None:
+        """Neat Video(Reduce Noise) 가 들어 있는 노드 번호들. 도구 목록을 못 읽는 버전이면 None."""
+        graph = _call(item, "GetNodeGraph")
+        n = _call(graph, "GetNumNodes")
+        if not graph or n is None or not hasattr(graph, "GetToolsInNode"):
+            return None
+        out = []
+        for i in range(1, int(n) + 1):
+            tools = _call(graph, "GetToolsInNode", i, default=[]) or []
+            names = " ".join(str(x).lower() for x in tools) if isinstance(tools, (list, tuple)) else ""
+            if "reduce noise" in names or "neat" in names:
+                out.append(i)
+        return out
+
+    @staticmethod
+    def node_count(item) -> int | None:
+        graph = _call(item, "GetNodeGraph")
+        n = _call(graph if graph else item, "GetNumNodes")
+        return int(n) if n is not None else None
+
     def clip_count(self) -> int:
         tl = self.timeline()
         total = 0

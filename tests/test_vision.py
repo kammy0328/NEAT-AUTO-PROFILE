@@ -69,3 +69,19 @@ def test_max_bright():
 def test_win_import_safe():
     from neatauto import win
     assert hasattr(win, "click")
+
+
+def test_node01_requires_node_bar(tpl):
+    from neatauto.vision import node01
+    t = tpl.raw("n01")
+    img = _canvas(4)
+    # 노드가 아닌 곳의 '01' 글자 (위에 바 없음)
+    img[600:600 + t.shape[0], 300:300 + t.shape[1]] = t
+    assert node01(img, t) is None
+    # 노드: 숫자 위 7px 에 밝은 바, 9px 에 어두운 줄
+    y, x = 300, 900
+    img[y:y + t.shape[0], x:x + t.shape[1]] = t
+    img[y - 7, x - 10:x + 40] = 162
+    img[y - 9, x - 10:x + 40] = 9
+    b = node01(img, t)
+    assert b is not None and (b.x, b.y) == (x, y)
