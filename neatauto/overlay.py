@@ -80,6 +80,12 @@ class Overlay:
                                    activebackground=BG, activeforeground=FG, selectcolor="#2A2A2E",
                                    font=(FONT, 8), anchor="w", highlightthickness=0, bd=0)
         self.chk2.pack(fill="x", pady=(2, 0))
+        self.smart = tk.BooleanVar(value=self._load().get("smart", True))
+        self.chk3 = tk.Checkbutton(self.frame, text="검은 화면 건너뛰기 · 밝고 노이즈 많은 프레임에서 프로파일",
+                                   variable=self.smart, command=self._save, bg=BG, fg=FG,
+                                   activebackground=BG, activeforeground=FG, selectcolor="#2A2A2E",
+                                   font=(FONT, 8), anchor="w", highlightthickness=0, bd=0)
+        self.chk3.pack(fill="x", pady=(2, 0))
 
         row2 = tk.Frame(self.frame, bg=BG)
         row2.pack(fill="x", pady=(6, 0))
@@ -155,16 +161,18 @@ class Overlay:
             with open(_settings_path(), "w", encoding="utf-8") as f:
                 json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y(),
                            "only_new": bool(self.only_new.get()),
-                           "add_missing": bool(self.add_missing.get())}, f)
+                           "add_missing": bool(self.add_missing.get()),
+                           "smart": bool(self.smart.get())}, f)
         except Exception:  # noqa: BLE001
             pass
 
     def _bg(self, color):
         for wdg in (self.root, self.frame, self.title, self.status, self.info, self.timing, self.help,
-                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master, self.chk, self.chk2):
+                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master, self.chk, self.chk2, self.chk3):
             wdg.configure(bg=color)
         self.chk.configure(activebackground=color)
         self.chk2.configure(activebackground=color)
+        self.chk3.configure(activebackground=color)
 
     def _draw_bar(self, frac):
         self.bar.delete("all")
@@ -187,6 +195,7 @@ class Overlay:
         self._draw_bar(0)
         self.runner.only_new = bool(self.only_new.get())
         self.runner.add_missing = bool(self.add_missing.get())
+        self.runner.smart = bool(self.smart.get())
         self.runner.start()
         self._tick()
 

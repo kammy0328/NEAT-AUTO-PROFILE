@@ -15,7 +15,7 @@ import numpy as np
 BASE_DPI = 192  # 템플릿을 뜬 화면 배율 (200%)
 
 # 이름: 통과 점수
-THRESH = {"nr": 0.86, "prep": 0.86, "auto": 0.80, "cancel": 0.80, "smallarea": 0.86}
+THRESH = {"nr": 0.86, "prep": 0.86, "auto": 0.80, "cancel": 0.80, "smallarea": 0.86, "continue": 0.86}
 
 
 def resource_dir() -> str:

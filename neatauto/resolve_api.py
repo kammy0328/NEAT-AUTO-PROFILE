@@ -160,6 +160,42 @@ class ResolveLink:
         n = _call(graph if graph else item, "GetNumNodes")
         return int(n) if n is not None else None
 
+    def analysis_jobs(self, first_iid=None) -> list:
+        """클립 분석 작업 목록 (타임라인 순서, first_iid 클립부터)."""
+        from .analysis import Job
+        tl = self.timeline()
+        project = self.project()
+        tfps = _call(tl, "GetSetting", "timelineFrameRate") or _call(project, "GetSetting", "timelineFrameRate", default="24")
+        try:
+            tfps = float(tfps)
+        except (TypeError, ValueError):
+            tfps = 24.0
+        rows = []
+        for t in range(1, int(_call(tl, "GetTrackCount", "video", default=0) or 0) + 1):
+            if _call(tl, "GetIsTrackEnabled", "video", t, default=True) is False:
+                continue
+            for item in (_call(tl, "GetItemListInTrack", "video", t, default=[]) or []):
+                mpi = _call(item, "GetMediaPoolItem")
+                props = _call(mpi, "GetClipProperty", default={}) or {}
+                path = str(props.get("File Path", "") or "")
+                try:
+                    fps = float(props.get("FPS") or tfps)
+                except (TypeError, ValueError):
+                    fps = tfps
+                dur = int(_call(item, "GetDuration", default=0) or 0)
+                ss, se = _call(item, "GetSourceStartFrame"), _call(item, "GetSourceEndFrame")
+                src_len = int(se) - int(ss) + 1 if ss is not None and se is not None else 0
+                left = int(_call(item, "GetLeftOffset", default=0) or 0)
+                rows.append((int(_call(item, "GetStart", default=0) or 0), -t, Job(
+                    iid=self.item_id(item), path=path, left=left, dur=dur, fps=fps,
+                    name=self.item_name(item), src_len=src_len)))
+        rows.sort(key=lambda r: (r[0], r[1]))
+        jobs = [r[2] for r in rows]
+        if first_iid:
+            idx = next((i for i, j in enumerate(jobs) if j.iid == first_iid), 0)
+            jobs = jobs[idx:] + jobs[:idx]
+        return jobs
+
     def clip_count(self) -> int:
         tl = self.timeline()
         total = 0

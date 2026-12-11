@@ -20,6 +20,7 @@ import traceback
 import cv2
 
 from . import win
+from .analysis import Analyzer
 from .resolve_api import ResolveError, ResolveLink, load_resolve
 from .vision import THRESH, Screen, Templates, find, first_node, max_bright
 
@@ -76,6 +77,8 @@ class Runner:
         self.neat_k = None
         self.only_new = True        # Tan 클립(이미 처리) 건너뛰기
         self.add_missing = True     # NR 노드가 없으면 맨 앞에 추가
+        self.smart = True           # 검은 화면 건너뛰기 · 밝고 노이즈 많은 프레임에서 프로파일
+        self.analyzer = None
         self.nr_copied = False
         self.restarts = 0
 
@@ -366,6 +369,14 @@ class Runner:
                      total, self.ctx, self.only_new)
         except ResolveError as e:
             raise Alert(str(e))
+        if self.smart:
+            try:
+                jobs = link.analysis_jobs(ResolveLink.item_id(link.current_item()))
+                self.analyzer = Analyzer(jobs)
+                log.info("클립 미리 분석 시작 (%d개)", len(jobs))
+            except Exception:  # noqa: BLE001
+                log.error("분석 준비 실패\n%s", traceback.format_exc())
+                self.analyzer = None
 
         self.boxes = [None, None]           # NR 라벨 · Prepare 버튼 지난 위치
         self.nr_copied = False
@@ -390,6 +401,9 @@ class Runner:
                     labels = ResolveLink.labels(item)
                     if self.only_new and ResolveLink.clip_color(item) == DONE_COLOR:
                         log.info("%s %s: 이미 처리(%s) → 건너뜀", pre, name, DONE_COLOR)
+                        self.skipped += 1
+                    elif self.analyzer and self.pick_frame(pre, iid, start) == "black":
+                        log.info("%s %s: 검은 화면 → 건너뜀", pre, name)
                         self.skipped += 1
                     else:
                         how = "nr"
@@ -430,6 +444,9 @@ class Runner:
                     self.clip_no -= 1
                     self.restart(str(e), start, iid)
         finally:
+            if self.analyzer:
+                self.analyzer.stop()
+                self.analyzer = None
             if self.link:
                 try:
                     self.link.save()
@@ -512,6 +529,24 @@ class Runner:
         self.boxes = [None, None]
         self._hung_since = self._odd_since = 0
         log.info("다빈치 재시작 완료 → 클립 %s 부터 이어서", iid)
+
+    def pick_frame(self, pre, iid, start):
+        """분석 결과로 검은 화면이면 'black', 아니면 고른 프레임으로 재생헤드를 옮기고 'ok'."""
+        self.status(f"{pre} · 프레임 분석")
+        r = self.analyzer.get(iid, 90)
+        if r is None or not r.ok:
+            log.info("%s: 분석 못 함 (%s) → 지금 프레임으로 진행", pre, r.why if r else "시간 초과")
+            return "ok"
+        if r.black:
+            return "black"
+        if r.best is not None and start is not None:
+            for _ in range(3):
+                self.link.goto_frame(start + r.best)
+                time.sleep(0.12)
+                if ResolveLink.item_id(self.link.current_item()) == iid:
+                    break
+            log.info("%s: 프레임 +%d 에서 프로파일", pre, r.best)
+        return "ok"
 
     def mark(self, step):
         now = time.perf_counter()
@@ -726,7 +761,7 @@ class Runner:
                 confirms += 1
                 if confirms > 3:
                     raise Alert(f"{pre}: Neat 확인창이 반복해서 뜹니다")
-                self.press_small_area(pre, cf)
+                self.press_confirm(pre, cf)
                 hits = 0
                 continue
             self.health(unknown=True, allow={neat})
@@ -749,21 +784,31 @@ class Runner:
             else:
                 hits = 0
 
-    def press_small_area(self, pre, cf):
-        """'The selected area is small' → Use the small area."""
+    def press_confirm(self, pre, cf):
+        """Neat 확인창: 'The selected area is small' → Use the small area,
+        'cannot automatically find a large uniform area' → Continue building profile.
+        (본문에도 같은 글자가 있을 수 있어서 창 아래쪽 버튼 줄에서만 찾는다)"""
         end = time.time() + 2
         while time.time() < end:
-            b = self.find_in("smallarea", cf)
+            x, y, w, h = win.vis_rect(cf)
+            by = y + int(h * 0.6)
+            g = self.scr.gray(x, by, w, y + h - by)
+            b = None
+            for name in ("smallarea", "continue"):
+                k = self.neat_k or self.k_of(cf)
+                b = find(g, self.tpl.get(name, round(192 * k)), THRESH[name], (x, by))
+                if b:
+                    break
             if b:
                 self.click(*b.center)
-                log.info("%s: 작은 영역 확인창 → Use the small area", pre)
+                log.info("%s: 확인창 → %s", pre, "Use the small area" if name == "smallarea" else "Continue building profile")
                 t = time.time() + 3
                 while win.is_window(cf) and time.time() < t:
                     time.sleep(0.03)
                 return
             time.sleep(0.05)
         p = self.save_debug("confirm")
-        raise Alert(f"{pre}: 확인창에서 'Use the small area' 버튼을 찾지 못했습니다"
+        raise Alert(f"{pre}: Neat 확인창에서 누를 버튼(Use the small area / Continue building profile)을 찾지 못했습니다"
                     + (f"\n화면 저장: {p}" if p else ""))
 
     def next_clip(self, iid) -> bool:
