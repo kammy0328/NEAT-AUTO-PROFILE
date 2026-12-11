@@ -72,6 +72,8 @@ class Runner:
         self.done = 0
         self.skipped = 0
         self.clip_no = 0
+        self.scale = None
+        self.neat_k = None
         self.only_new = True        # Tan 클립(이미 처리) 건너뛰기
         self.add_missing = True     # NR 노드가 없으면 맨 앞에 추가
         self.nr_copied = False
@@ -131,6 +133,7 @@ class Runner:
     def _main(self):
         self.done = self.skipped = self.clip_no = 0
         self.times = {}
+        self.scale = None
         t0 = time.time()
         result, msg = "alert", ""
         try:
@@ -180,7 +183,22 @@ class Runner:
         return 0
 
     def k_of(self, hwnd) -> float:
-        return win.window_dpi(hwnd) / 192
+        """화면 요소 크기 배율 (템플릿 기준 1.0). 다빈치는 Windows 배율과 별개로 자체 UI 배율을 쓰므로
+        DPI 로 계산하지 않고, 실제로 템플릿이 맞은 배율(self.scale)을 쓴다."""
+        return self.scale or 1.0
+
+    def scale_candidates(self) -> list[float]:
+        if self.scale:
+            return [self.scale]
+        try:
+            dk = round(win.window_dpi(self.resolve_main()) / 192, 2)
+        except Exception:  # noqa: BLE001
+            dk = 1.0
+        out = []
+        for s in (1.0, dk, 0.75, 1.25, 0.5, 1.5, 0.67, 1.33, 0.875, 1.125):
+            if s not in out:
+                out.append(s)
+        return out
 
     # ------------------------------------------------------------ 감시
     def health(self, unknown: bool = False, allow=()):
@@ -257,7 +275,19 @@ class Runner:
         return self.scr.gray(x, y, w, h), (x, y)
 
     def find_in(self, name, hwnd, near=None, pad=80):
-        """창 안에서 찾기. near(지난 위치)가 있으면 그 주변부터."""
+        """창 안에서 찾기. near(지난 위치)가 있으면 그 주변부터.
+        배율을 아직 모르면 여러 크기로 찾아보고, 맞은 배율을 기억한다."""
+        if self.scale is None and near is None:
+            # 창 영역 → 그래도 없으면 화면 전체 (창 위치를 잘못 잡았을 때 대비)
+            vx, vy, vw, vh = win.virtual_screen()
+            for g, off in (self.grab_win(hwnd), (self.scr.gray(vx, vy, vw, vh), (vx, vy))):
+                for s in self.scale_candidates():
+                    b = find(g, self.tpl.get(name, round(192 * s)), THRESH[name], off)
+                    if b:
+                        self.scale = s
+                        log.info("화면 요소 배율 %.3g (템플릿 '%s' 기준, 위치 %d,%d)", s, name, b.x, b.y)
+                        return b
+            return None
         k = self.k_of(hwnd)
         t = self.tpl.get(name, round(192 * k))
         if near is not None:
@@ -271,7 +301,11 @@ class Runner:
                 if b:
                     return b
         g, off = self.grab_win(hwnd)
-        return find(g, t, THRESH[name], off)
+        b = find(g, t, THRESH[name], off)
+        if b is None and name in ("nr", "prep"):
+            vx, vy, vw, vh = win.virtual_screen()
+            b = find(self.scr.gray(vx, vy, vw, vh), t, THRESH[name], (vx, vy))
+        return b
 
     def bright_at(self, cx, cy, hw, hh) -> int:
         return max_bright(self.scr.gray(cx - hw, cy - hh, 2 * hw, 2 * hh))
@@ -317,6 +351,8 @@ class Runner:
         if not main:
             raise Alert("DaVinci Resolve 창을 찾지 못했습니다.")
         pid = next((w.pid for w in win.list_windows(RPROC) if w.hwnd == main), 0)
+        log.info("다빈치 창 %s · DPI %s · 화면 %s · 다빈치 창 목록 %s", win.vis_rect(main), win.window_dpi(main),
+                 win.virtual_screen(), [(w.title[:30], win.vis_rect(w.hwnd)) for w in win.list_windows(RPROC)])
         self.resolve_exe = win.process_path(pid) if pid else ""
 
         try:
@@ -645,13 +681,21 @@ class Runner:
             if not win.is_window(neat):
                 raise Alert(f"{pre}: Neat 창이 바로 닫혔습니다")
             x, y, w, h = win.vis_rect(neat)
-            k = self.k_of(neat)
-            au = (x + round(NEAT_AUTO[0] * k), y + round(NEAT_AUTO[1] * k))
-            cc = (x + w - round(NEAT_CANCEL[0] * k), y + h - round(NEAT_CANCEL[1] * k))
-            ap = (x + w - round(NEAT_APPLY[0] * k), y + h - round(NEAT_APPLY[1] * k))
-            if (self.bright_at(*cc, round(26 * k), round(8 * k)) > WHITE
-                    and self.bright_at(*au, round(50 * k), round(9 * k)) > WHITE):
-                return au, cc, ap
+            ks = []
+            for kk in (self.neat_k, 1.0, self.k_of(neat), round(win.window_dpi(neat) / 192, 3)):
+                if kk and kk not in ks:
+                    ks.append(kk)
+            for k in ks:
+                au = (x + round(NEAT_AUTO[0] * k), y + round(NEAT_AUTO[1] * k))
+                cc = (x + w - round(NEAT_CANCEL[0] * k), y + h - round(NEAT_CANCEL[1] * k))
+                ap = (x + w - round(NEAT_APPLY[0] * k), y + h - round(NEAT_APPLY[1] * k))
+                if (self.bright_at(*cc, round(26 * k), round(8 * k)) > WHITE
+                        and self.bright_at(*au, round(50 * k), round(9 * k)) > WHITE):
+                    if self.neat_k != k:
+                        log.info("Neat 창 배율 %.3g", k)
+                    self.neat_k = k
+                    return au, cc, ap
+            k = self.neat_k or 1.0
             if time.time() - t0 > 1.2:            # 창 크기가 달라 배치가 다르면 이미지로
                 cb = self.find_in("cancel", neat)
                 ab = self.find_in("auto", neat) if cb else None
@@ -666,7 +710,7 @@ class Runner:
 
     def wait_apply(self, pre, neat, cc, ap):
         """Apply 가 꺼졌다가(진행 중) 다시 켜지면(완료) 끝."""
-        k = self.k_of(neat)
+        k = self.neat_k or 1.0
         t0 = time.time()
         saw_off = False
         hits = 0
