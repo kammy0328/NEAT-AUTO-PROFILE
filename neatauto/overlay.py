@@ -69,6 +69,12 @@ class Overlay:
         self.b_pause = self._btn(row, "일시정지", self.on_pause)
         self.b_stop = self._btn(row, "중지", self.on_stop)
 
+        self.only_new = tk.BooleanVar(value=self._load().get("only_new", True))
+        self.chk = tk.Checkbutton(self.frame, text="처리 안 한 클립만 (Tan 클립 건너뛰기)", variable=self.only_new,
+                                  command=self._save, bg=BG, fg=FG, activebackground=BG, activeforeground=FG,
+                                  selectcolor="#2A2A2E", font=(FONT, 8), anchor="w", highlightthickness=0, bd=0)
+        self.chk.pack(fill="x", pady=(8, 0))
+
         row2 = tk.Frame(self.frame, bg=BG)
         row2.pack(fill="x", pady=(6, 0))
         self.b_off = self._btn(row2, "NR 전부 끄기", lambda: self.on_toggle(False))
@@ -123,28 +129,34 @@ class Overlay:
         if self._drag:
             self.root.geometry(f"+{e.x_root - self._drag[0]}+{e.y_root - self._drag[1]}")
 
-    def _place(self):
+    def _load(self) -> dict:
         try:
             with open(_settings_path(), encoding="utf-8") as f:
-                s = json.load(f)
+                return json.load(f)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _place(self):
+        s = self._load()
+        if "x" in s and "y" in s:
             self.root.geometry(f"+{int(s['x'])}+{int(s['y'])}")
             return
-        except Exception:  # noqa: BLE001
-            pass
         w = self.root.winfo_reqwidth()
         self.root.geometry(f"+{self.root.winfo_screenwidth() - w - 40}+40")
 
     def _save(self):
         try:
             with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
+                json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y(),
+                           "only_new": bool(self.only_new.get())}, f)
         except Exception:  # noqa: BLE001
             pass
 
     def _bg(self, color):
         for wdg in (self.root, self.frame, self.title, self.status, self.info, self.timing, self.help,
-                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master):
+                    self.close_btn, self.title.master, self.b_start.master, self.b_off.master, self.chk):
             wdg.configure(bg=color)
+        self.chk.configure(activebackground=color)
 
     def _draw_bar(self, frac):
         self.bar.delete("all")
@@ -165,6 +177,7 @@ class Overlay:
         self._set(self.b_off, False)
         self._set(self.b_on, False)
         self._draw_bar(0)
+        self.runner.only_new = bool(self.only_new.get())
         self.runner.start()
         self._tick()
 

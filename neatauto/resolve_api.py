@@ -17,6 +17,23 @@ class ResolveError(Exception):
     pass
 
 
+def frames_to_tc(frame: int, fps: float, drop: bool = False) -> str:
+    base = int(round(fps)) or 24
+    frame = int(frame)
+    if drop and base in (30, 60):
+        d = 2 if base == 30 else 4
+        per10 = base * 600 - d * 9
+        tens, rem = divmod(frame, per10)
+        if rem >= d:
+            frame += d * 9 * tens + d * ((rem - d) // (base * 60 - d))
+        else:
+            frame += d * 9 * tens
+    ff = frame % base
+    s = frame // base
+    sep = ";" if drop and base in (30, 60) else ":"
+    return f"{s // 3600:02d}:{(s // 60) % 60:02d}:{s % 60:02d}{sep}{ff:02d}"
+
+
 _module = None
 
 
@@ -161,6 +178,75 @@ class ResolveLink:
             if progress:
                 progress(n, len(items))
         return res
+
+    # ------------------------------------------------ 클립 컬러 (처리 표시)
+    @staticmethod
+    def clip_color(item) -> str:
+        return str(_call(item, "GetClipColor", default="") or "")
+
+    @staticmethod
+    def set_clip_color(item, color: str) -> bool:
+        return bool(_call(item, "SetClipColor", color, default=False))
+
+    @staticmethod
+    def item_start(item) -> int | None:
+        s = _call(item, "GetStart")
+        return int(s) if s is not None else None
+
+    # ------------------------------------------------ 재시작 후 같은 자리로
+    def context(self) -> dict:
+        """프로젝트 이름 · 프로젝트 매니저 폴더 경로 · 타임라인 이름 (다빈치를 다시 켠 뒤 돌아오기용)."""
+        pm = _call(self.resolve, "GetProjectManager")
+        project = self.project()
+        tl = self.timeline()
+        path: list[str] = []
+        for _ in range(30):                                   # 지금 폴더에서 루트까지 이름을 모은다
+            name = str(_call(pm, "GetCurrentFolder", default="") or "")
+            if not _call(pm, "GotoParentFolder", default=False):
+                break
+            path.insert(0, name)
+        _call(pm, "GotoRootFolder")
+        for name in path:                                     # 원래 폴더로 되돌아간다
+            _call(pm, "OpenFolder", name)
+        return {"project": str(_call(project, "GetName", default="") or ""), "folders": path,
+                "timeline": str(_call(tl, "GetName", default="") or "")}
+
+    def reopen(self, ctx: dict):
+        pm = _call(self.resolve, "GetProjectManager")
+        if pm is None:
+            raise ResolveError("프로젝트 매니저에 연결하지 못했습니다.")
+        cur = _call(pm, "GetCurrentProject")
+        if str(_call(cur, "GetName", default="")) != ctx["project"]:
+            _call(pm, "GotoRootFolder")
+            for name in ctx["folders"]:
+                _call(pm, "OpenFolder", name)
+            if not _call(pm, "LoadProject", ctx["project"]):
+                raise ResolveError(f"프로젝트 '{ctx['project']}' 를 다시 열지 못했습니다.")
+        project = self.project()
+        tl = self.timeline()
+        if str(_call(tl, "GetName", default="")) != ctx["timeline"]:
+            for i in range(1, int(_call(project, "GetTimelineCount", default=0) or 0) + 1):
+                cand = _call(project, "GetTimelineByIndex", i)
+                if str(_call(cand, "GetName", default="")) == ctx["timeline"]:
+                    _call(project, "SetCurrentTimeline", cand)
+                    break
+        if not self.timeline():
+            raise ResolveError(f"타임라인 '{ctx['timeline']}' 를 다시 열지 못했습니다.")
+        _call(self.resolve, "OpenPage", "color")
+
+    def goto_frame(self, frame: int) -> bool:
+        tl = self.timeline()
+        project = self.project()
+        fps = _call(tl, "GetSetting", "timelineFrameRate") or _call(project, "GetSetting", "timelineFrameRate", default="24")
+        try:
+            fps = float(fps)
+        except (TypeError, ValueError):
+            fps = 24.0
+        drop = str(_call(tl, "GetSetting", "timelineDropFrameTimecode", default="0")) == "1"
+        return bool(_call(tl, "SetCurrentTimecode", frames_to_tc(frame, fps, drop), default=False))
+
+    def quit(self):
+        _call(self.resolve, "Quit")
 
     def save(self) -> bool:
         pm = _call(self.resolve, "GetProjectManager")

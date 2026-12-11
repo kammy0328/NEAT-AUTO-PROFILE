@@ -20,7 +20,7 @@ import traceback
 import cv2
 
 from . import win
-from .resolve_api import ResolveError, ResolveLink
+from .resolve_api import ResolveError, ResolveLink, load_resolve
 from .vision import THRESH, Screen, Templates, find, max_bright
 
 log = logging.getLogger("neatauto")
@@ -52,6 +52,15 @@ class Stopped(Exception):
     pass
 
 
+class NeedRestart(Exception):
+    """다빈치를 껐다 켜야 하는 상황 (Neat Internal Error · 크래시 · 무응답)."""
+
+
+DONE_COLOR = "Tan"        # 처리한 클립 표시
+SAVE_EVERY = 10           # 이 개수마다 프로젝트 저장 (크래시 때 잃는 작업을 줄임)
+MAX_RESTARTS = 3
+
+
 class Runner:
     def __init__(self, ui):
         self.ui = ui                      # ui(kind, **data) : 'status' | 'progress' | 'done'
@@ -63,6 +72,8 @@ class Runner:
         self.done = 0
         self.skipped = 0
         self.clip_no = 0
+        self.only_new = True        # Tan 클립(이미 처리) 건너뛰기
+        self.restarts = 0
 
     # ------------------------------------------------------------ 제어
     def start(self):
@@ -174,12 +185,12 @@ class Runner:
         wins = win.list_windows(RPROC)
         main = self.resolve_main(wins)
         if not main:
-            raise Alert("DaVinci Resolve 가 꺼졌습니다 (크래시 가능성).")
+            raise NeedRestart("다빈치가 꺼짐 (크래시)")
         if win.is_hung(main):
             if not self._hung_since:
                 self._hung_since = time.time()
             elif time.time() - self._hung_since > T_HUNG:
-                raise Alert(f"DaVinci Resolve 가 {T_HUNG}초 이상 응답하지 않습니다.")
+                raise NeedRestart(f"다빈치 {T_HUNG}초 이상 응답 없음")
         else:
             self._hung_since = 0
         mb = next((w for w in wins if w.cls == "#32770"), None)
@@ -219,15 +230,12 @@ class Runner:
             if n:
                 win.close_window(n)
                 time.sleep(0.5)
-            saved = False
             if self.link:
                 try:
-                    saved = self.link.save()
+                    log.info("프로젝트 저장: %s", self.link.save())
                 except Exception:  # noqa: BLE001
-                    saved = False
-            raise Alert(f"Neat Video Internal Error (클립 #{self.clip_no})\n"
-                        f"확인을 눌렀고 프로젝트를 {'저장했습니다' if saved else '저장하지 못했습니다'}.\n"
-                        f"다빈치를 껐다 켠 뒤 이 클립부터 다시 시작하세요.")
+                    pass
+            raise NeedRestart("Neat Internal Error")
         raise Alert(f"클립 #{self.clip_no}: 처음 보는 오류창 [{mb.title}] {text}")
 
     def check_stop(self):
@@ -301,70 +309,176 @@ class Runner:
         self._hung_since = 0
         self._odd_since = 0
         self.link = None
+        self.restarts = 0
         self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
-        if not self.resolve_main():
+        main = self.resolve_main()
+        if not main:
             raise Alert("DaVinci Resolve 창을 찾지 못했습니다.")
+        pid = next((w.pid for w in win.list_windows(RPROC) if w.hwnd == main), 0)
+        self.resolve_exe = win.process_path(pid) if pid else ""
 
         try:
             link = ResolveLink()
             link.connect()
             link.ensure_color_page()
             self.link = link
+            self.ctx = link.context()
             total = link.clip_count()
-            log.info("Resolve API 연결됨 · 클립 %d개", total)
+            log.info("Resolve API 연결됨 · 클립 %d개 · %s · 처리 안 한 클립만=%s",
+                     total, self.ctx, self.only_new)
         except ResolveError as e:
             raise Alert(str(e))
 
-        nr_box = prep_box = None
+        self.boxes = [None, None]           # NR 라벨 · Prepare 버튼 지난 위치
         seen: set[str] = set()
-        while True:
-            self.wait_pause()
-            self.clip_no += 1
-            pre = f"클립 #{self.clip_no}"
-            self.ui("progress", done=self.done, skipped=self.skipped, clip=self.clip_no, total=total)
-            self.health(unknown=True)
+        since_save = 0
+        try:
+            while True:
+                self.wait_pause()
+                self.clip_no += 1
+                pre = f"클립 #{self.clip_no}"
+                self.ui("progress", done=self.done, skipped=self.skipped, clip=self.clip_no, total=total)
+                iid, start = None, None
+                try:
+                    self.health(unknown=True)
+                    item = self.link.current_item()
+                    iid = ResolveLink.item_id(item)
+                    start = ResolveLink.item_start(item)
+                    if iid in seen:                       # 같은 클립으로 돌아왔으면 끝
+                        return "end"
+                    seen.add(iid)
+                    name = ResolveLink.item_name(item)
+                    labels = ResolveLink.labels(item)
+                    if self.only_new and ResolveLink.clip_color(item) == DONE_COLOR:
+                        log.info("%s %s: 이미 처리(%s) → 건너뜀", pre, name, DONE_COLOR)
+                        self.skipped += 1
+                    elif labels is not None and "nr" not in labels:
+                        log.info("%s %s: NR 노드 없음 → 건너뜀", pre, name)
+                        self.skipped += 1
+                    else:
+                        self.process_clip(pre)
+                        ResolveLink.set_clip_color(item, DONE_COLOR)
+                        self.done += 1
+                        since_save += 1
+                        log.info("%s %s: OK", pre, name)
+                        if since_save >= SAVE_EVERY:
+                            log.info("중간 저장: %s", self.link.save())
+                            since_save = 0
 
-            item = self.link.current_item()
-            iid = ResolveLink.item_id(item)
-            if iid in seen:                       # 같은 클립으로 돌아왔으면 끝
-                return "end"
-            seen.add(iid)
-            labels = ResolveLink.labels(item)
-            if labels is not None and "nr" not in labels:
-                log.info("%s %s: NR 노드 없음 → 건너뜀", pre, ResolveLink.item_name(item))
-                self.skipped += 1
-            else:
-                nr_box, prep_box = self.process_clip(pre, nr_box, prep_box)
-                self.done += 1
-                log.info("%s %s: OK", pre, ResolveLink.item_name(item))
+                    self.check_stop()
+                    self.status(f"{pre} · 다음 클립으로 이동")
+                    self._t = time.perf_counter()
+                    moved = self.next_clip(iid)
+                    if moved:
+                        self.mark("이동")
+                    if self.times and self.done:
+                        avg = {k: v / self.done for k, v in self.times.items()}
+                        self.ui("timing", avg=avg)
+                        log.info("%s 누적 평균: %s", pre, " · ".join(f"{k} {v:.2f}s" for k, v in avg.items()))
+                    if not moved:
+                        return "end"
+                except NeedRestart as e:
+                    seen.discard(iid)
+                    self.clip_no -= 1
+                    self.restart(str(e), start, iid)
+        finally:
+            if self.link:
+                try:
+                    self.link.save()
+                except Exception:  # noqa: BLE001
+                    pass
 
+    # ------------------------------------------------------------ 다빈치 재시작
+    def restart(self, reason: str, start, iid):
+        self.restarts += 1
+        log.warning("다빈치 재시작 %d/%d: %s (클립 시작 프레임 %s)", self.restarts, MAX_RESTARTS, reason, start)
+        if self.restarts > MAX_RESTARTS:
+            raise Alert(f"다빈치를 {MAX_RESTARTS}번 재시작했는데도 문제가 반복됩니다.\n마지막 원인: {reason}")
+        exe = self.resolve_exe or os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                                               "Blackmagic Design", "DaVinci Resolve", "Resolve.exe")
+        if not os.path.isfile(exe):
+            raise Alert(f"{reason}\n다빈치 실행 파일을 찾지 못해 재시작할 수 없습니다.")
+
+        # 1) 끄기: API 로 종료 → 안 꺼지면 강제 종료
+        self.status(f"다빈치 재시작 중 ({reason}) · 종료")
+        for w in win.list_windows(RPROC):
+            if "Neat Video" in w.title or w.cls == "#32770":
+                win.close_window(w.hwnd)
+        if self.link:
+            try:
+                self.link.quit()
+            except Exception:  # noqa: BLE001
+                pass
+        end = time.time() + 60
+        while win.process_ids(RPROC) and time.time() < end:
             self.check_stop()
-            self.status(f"{pre} · 다음 클립으로 이동")
-            self._t = time.perf_counter()
-            moved = self.next_clip(iid)
-            if moved:
-                self.mark("이동")
-            if self.times:
-                n = max(1, self.done)
-                avg = {k: v / n for k, v in self.times.items()}
-                self.ui("timing", avg=avg)
-                log.info("%s 누적 평균: %s", pre, " · ".join(f"{k} {v:.2f}s" for k, v in avg.items()))
-            if not moved:
-                return "end"
+            time.sleep(0.5)
+        for pid in win.process_ids(RPROC):
+            log.warning("다빈치 강제 종료 pid %s", pid)
+            win.terminate(pid)
+        end = time.time() + 20
+        while win.process_ids(RPROC) and time.time() < end:
+            time.sleep(0.5)
+        time.sleep(2)
+
+        # 2) 켜기 → API 연결될 때까지
+        self.status(f"다빈치 재시작 중 ({reason}) · 실행")
+        win.launch(exe)
+        link = None
+        end = time.time() + 300
+        while time.time() < end:
+            self.check_stop()
+            time.sleep(2)
+            try:
+                cand = ResolveLink()
+                cand.resolve = load_resolve()
+                if cand.alive():
+                    link = cand
+                    break
+            except ResolveError:
+                continue
+        if link is None:
+            raise Alert(f"{reason}\n다빈치를 다시 켰지만 5분 안에 연결되지 않았습니다.")
+
+        # 3) 같은 프로젝트 · 타임라인 · 컬러 페이지 · 그 클립으로
+        self.status(f"다빈치 재시작 중 ({reason}) · 프로젝트 열기")
+        try:
+            link.reopen(self.ctx)
+        except ResolveError as e:
+            raise Alert(f"{reason}\n재시작 후 {e}")
+        self.link = link
+        end = time.time() + 120                     # 메인 창이 뜨고 응답할 때까지
+        while time.time() < end:
+            m = self.resolve_main()
+            if m and not win.is_hung(m):
+                break
+            time.sleep(0.5)
+        time.sleep(3)
+        if start is not None:
+            for _ in range(3):
+                link.goto_frame(start)
+                time.sleep(0.5)
+                if ResolveLink.item_id(link.current_item()) == iid:
+                    break
+        self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
+        self.boxes = [None, None]
+        self._hung_since = self._odd_since = 0
+        log.info("다빈치 재시작 완료 → 클립 %s 부터 이어서", iid)
 
     def mark(self, step):
         now = time.perf_counter()
         self.times[step] = self.times.get(step, 0) + now - self._t
         self._t = now
 
-    def process_clip(self, pre, nr_box, prep_box):
+    def process_clip(self, pre):
+        nr_box, prep_box = self.boxes
         main = self.resolve_main()
         self._t = time.perf_counter()
 
         # 1) NR 노드 선택
         self.status(f"{pre} · NR 노드 선택")
         box = None
-        end = time.time() + 1.5
+        end = time.time() + (1.5 if nr_box else 10)     # 첫 클립 · 재시작 직후엔 화면이 늦게 뜰 수 있음
         while time.time() < end and not box:
             box = self.find_in("nr", main, nr_box)
             if not box:
@@ -380,7 +494,7 @@ class Runner:
 
         # 2) Prepare Noise Profile (OpenFX 패널이 NR 노드로 바뀔 때까지 재시도)
         box = None
-        end = time.time() + 2.0
+        end = time.time() + (2.0 if prep_box else 5)
         while time.time() < end and not box:
             time.sleep(0.03)
             box = self.find_in("prep", main, prep_box)
@@ -418,7 +532,7 @@ class Runner:
                 raise Alert(f"{pre}: Apply 후 Neat 창이 닫히지 않습니다")
             time.sleep(0.02)
         self.mark("적용")
-        return nr_box, prep_box
+        self.boxes = [nr_box, prep_box]
 
     def wait_neat(self, pre, before) -> int:
         t0 = time.time()
@@ -532,4 +646,6 @@ class Runner:
             if new and new != iid:
                 time.sleep(0.05)
                 return True
+        if not self.resolve_main() or not self.link.alive():
+            raise NeedRestart("다빈치가 꺼짐 (크래시)")
         return False
