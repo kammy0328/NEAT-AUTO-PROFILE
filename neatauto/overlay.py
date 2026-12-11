@@ -90,6 +90,7 @@ class Overlay:
         row2.pack(fill="x", pady=(6, 0))
         self.b_off = self._btn(row2, "NR 전부 끄기", lambda: self.on_toggle(False))
         self.b_on = self._btn(row2, "NR 전부 켜기", lambda: self.on_toggle(True))
+        self.b_check = self._btn(row2, "전체 검사", self.on_verify)
 
         self.help = tk.Label(self.frame, text="실행 중에도 마우스 사용 가능 (Resolve 창 위 작업만 피해주세요)\n"
                                               "OpenFX 패널과 노드 에디터의 NR 노드가 화면에 보여야 합니다",
@@ -106,6 +107,7 @@ class Overlay:
         self._set(self.b_stop, False)
         self._set(self.b_off, True)
         self._set(self.b_on, True)
+        self._set(self.b_check, True)
 
         r.update_idletasks()
         self._place()
@@ -189,6 +191,7 @@ class Overlay:
         self._set(self.b_pause, True)
         self._set(self.b_stop, True)
         self.timing.configure(text="")
+        self._set(self.b_check, False)
         self._set(self.b_off, False)
         self._set(self.b_on, False)
         self._draw_bar(0)
@@ -201,11 +204,24 @@ class Overlay:
     def on_toggle(self, enabled: bool):
         self._bg(BG)
         self.info.configure(text="")
-        for b in (self.b_start, self.b_off, self.b_on):
+        for b in (self.b_start, self.b_off, self.b_on, self.b_check):
             self._set(b, False)
         self._draw_bar(0)
         self.status.configure(text="Resolve 연결 중…")
         self.runner.toggle_nr(enabled)
+
+    def on_verify(self):
+        self._bg(BG)
+        self.info.configure(text="")
+        self.timing.configure(text="")
+        for b in (self.b_start, self.b_off, self.b_on, self.b_check):
+            self._set(b, False)
+        self._set(self.b_stop, True)
+        self._draw_bar(0)
+        self.status.configure(text="전체 검사 · 첫 클립부터 NR 노드의 프로파일 적용 여부 확인")
+        import time
+        self._t_start = time.time()
+        self.runner.verify_all()
 
     def on_pause(self):
         self.runner.pause = not self.runner.pause
@@ -252,6 +268,7 @@ class Overlay:
                     self._set(self.b_start, True, accent=True)
                     self._set(self.b_off, True)
                     self._set(self.b_on, True)
+                    self._set(self.b_check, True)
                     self._draw_bar(1 if d["ok"] else 0)
                     self.status.configure(text=d["msg"].replace("\n", " "))
                     if not d["ok"]:
@@ -265,10 +282,17 @@ class Overlay:
         self._set(self.b_start, True, accent=True)
         self._set(self.b_off, True)
         self._set(self.b_on, True)
+        self._set(self.b_check, True)
         self._set(self.b_pause, False)
         self._set(self.b_stop, False)
         el = int(d["elapsed"])
         tm = f"{el // 60:02d}:{el % 60:02d}"
+        if d["result"] == "verified":
+            self._draw_bar(1)
+            self.status.configure(text=d["msg"].split("\n")[0])
+            if "적용 안 됨 0개" not in d["msg"]:
+                self.notice("Neat Auto Profile · 검사 결과", d["msg"])
+            return
         if d["result"] == "end":
             self._draw_bar(1)
             self.status.configure(text=f"완료 · {d['done']}개 처리 · {d['skipped']}개 건너뜀 · {tm}")

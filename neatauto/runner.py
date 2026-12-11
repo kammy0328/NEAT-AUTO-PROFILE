@@ -35,6 +35,7 @@ NEAT_CANCEL = (277, 33)          # Neat 창 오른쪽 아래 → Cancel 가운�
 NEAT_APPLY = (130, 33)           # Neat 창 오른쪽 아래 → Apply 가운데
 APPLY_FROM_CANCEL = 147          # 이미지로 찾았을 때: Cancel 가운데 → Apply 가운데
 WHITE = 210                      # 활성 버튼 글자 밝기
+ADJUST_ON = 115                  # OpenFX 패널 Adjust Filter Settings 켜짐 (프로파일 적용됨)
 
 T_REACT, T_OPEN, T_PROFILE, T_HUNG, T_NEXT = 45, 180, 120, 90, 3.0
 
@@ -131,6 +132,105 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             log.error("NR %s 오류\n%s", word, traceback.format_exc())
             self.ui("toggled", ok=False, msg=f"NR {word} 중 오류: {type(e).__name__}: {e}")
+
+    def verify_all(self):
+        """모든 컷의 NR 노드에 프로파일이 적용됐는지 검사 (작업 스레드에서)."""
+        if self.running():
+            return
+        self.stop_evt.clear()
+        self.pause = False
+        self.thread = threading.Thread(target=self._verify_main, daemon=True)
+        self.thread.start()
+
+    def _verify_main(self):
+        t0 = time.time()
+        self.done = self.skipped = self.clip_no = 0
+        self.times = {}
+        self.scale = None
+        result, msg = "alert", ""
+        try:
+            self.scr = Screen()
+            msg = self._verify()
+            result = "verified"
+        except Stopped:
+            result = "stop"
+        except Alert as e:
+            msg = str(e)
+        except Exception as e:  # noqa: BLE001
+            log.error("검사 중 오류\n%s", traceback.format_exc())
+            msg = f"프로그램 내부 오류: {type(e).__name__}: {e}"
+        self.ui("done", result=result, msg=msg, done=self.done, skipped=self.skipped, elapsed=time.time() - t0)
+
+    def _verify(self) -> str:
+        self._hung_since = self._odd_since = 0
+        self.base_wins = {w.hwnd for w in win.list_windows(RPROC)}
+        self.nr_copied = True                       # 검사에선 복사하지 않음
+        link = ResolveLink()
+        try:
+            link.connect()
+        except ResolveError as e:
+            raise Alert(str(e))
+        link.ensure_color_page()
+        self.link = link
+        jobs = link.analysis_jobs()
+        total = link.clip_count()
+        if jobs:                                    # 타임라인 첫 클립부터
+            first = next((it for it in link.items() if ResolveLink.item_id(it) == jobs[0].iid), None)
+            s = ResolveLink.item_start(first) if first is not None else None
+            if s is not None:
+                link.goto_frame(s)
+                time.sleep(0.3)
+        log.info("==== 전체 검사 시작 (클립 %d개) ====", total)
+        ok, bad, nonr = [], [], []
+        seen: set[str] = set()
+        boxes = [None, None]
+        while True:
+            self.check_stop()
+            self.clip_no += 1
+            self.ui("progress", done=self.done, skipped=self.skipped, clip=self.clip_no, total=total)
+            self.health()
+            item = link.current_item()
+            iid = ResolveLink.item_id(item)
+            if iid in seen:
+                break
+            seen.add(iid)
+            name = ResolveLink.item_name(item)
+            labels = ResolveLink.labels(item)
+            pre = f"검사 #{self.clip_no}"
+            if labels is not None and "nr" not in labels:
+                nonr.append(self.clip_no)
+            else:
+                main = self.resolve_main()
+                self.front(main)
+                self.status(f"{pre} · 확인 중")
+                boxes[0] = self.select_nr(pre, main, boxes[0])
+                box = self.find_prep(pre, main, boxes[1], soft=True)
+                if box is None:
+                    bad.append(self.clip_no)
+                    log.info("%s %s: Prepare 버튼 없음 (Neat 없음?)", pre, name)
+                else:
+                    boxes[1] = box
+                    time.sleep(0.1)
+                    if self.adjust_on(box):
+                        ok.append(self.clip_no)
+                        self.done += 1
+                    else:
+                        bad.append(self.clip_no)
+                        if ResolveLink.clip_color(item) == DONE_COLOR:
+                            ResolveLink.clear_clip_color(item)
+                        log.info("%s %s: 프로파일 적용 안 됨 → Tan 해제", pre, name)
+            if not self.next_clip(iid):
+                break
+        try:
+            link.save()
+        except Exception:  # noqa: BLE001
+            pass
+        msg = f"검사 끝 · 적용됨 {len(ok)}개 · 적용 안 됨 {len(bad)}개 · NR 없음 {len(nonr)}개"
+        if bad:
+            msg += "\n적용 안 된 컷: " + ", ".join(f"#{n}" for n in bad[:40]) + \
+                   "\n(Tan 표시를 지웠습니다. '처리 안 한 클립만' 으로 다시 시작하면 이 컷들만 처리합니다)"
+        log.info(msg.replace("\n", " "))
+        return msg
 
     def request_stop(self):
         self.pause = False
@@ -557,6 +657,22 @@ class Runner:
         self._hung_since = self._odd_since = 0
         log.info("다빈치 재시작 완료 → 클립 %s 부터 이어서", iid)
 
+    def adjust_on(self, prep_box) -> bool:
+        """Prepare 버튼 아래 'Adjust Filter Settings' 가 켜져 있으면 프로파일이 적용된 것 (꺼짐 ~83, 켜짐 ~146)."""
+        k = self.k_of(self.resolve_main())
+        x, y = prep_box.x, prep_box.y + round(39 * k)
+        return max_bright(self.scr.gray(x, y, prep_box.w, round(24 * k))) > ADJUST_ON
+
+    def wait_applied(self, main, prep_box, timeout=2.5) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            self.front(main)
+            box = self.find_in("prep", main, prep_box) or prep_box
+            if self.adjust_on(box):
+                return True
+            time.sleep(0.1)
+        return False
+
     def front(self, main):
         """화면에서 찾고 클릭하려면 다빈치가 보여야 한다. 다른 창(크롬 등)이 덮고 있으면 맨 앞으로."""
         if win.is_foreground(main):
@@ -618,6 +734,17 @@ class Runner:
             return False
         self.finish_neat(pre)
         self.boxes = [nr_box, prep_box]
+        # Apply 가 실제로 적용됐는지: OpenFX 패널 Adjust Filter Settings 가 켜졌는지 확인
+        if not self.wait_applied(main, prep_box):
+            log.warning("%s: Apply 후 프로파일이 적용되지 않음 → 한 번 더", pre)
+            self.status(f"{pre} · 적용 확인 실패 → 다시 처리")
+            prep_box = self.press_prepare(pre, main, prep_box)
+            self.finish_neat(pre)
+            if not self.wait_applied(main, prep_box):
+                p = self.save_debug("apply")
+                raise Alert(f"{pre}: Auto Profile 후 Apply 가 적용되지 않았습니다 (두 번 시도)"
+                            + (f"\n화면 저장: {p}" if p else ""))
+        log.info("%s: 적용 확인됨", pre)
         return True
 
     def select_nr(self, pre, main, nr_box):
@@ -695,8 +822,8 @@ class Runner:
         # 붙여넣은 노드가 이미 선택돼 있으므로 바로 Prepare 로
         return None
 
-    def press_prepare(self, pre, main, prep_box, soft=False):
-        # Prepare Noise Profile (OpenFX 패널이 선택한 노드로 바뀔 때까지 재시도)
+    def find_prep(self, pre, main, prep_box, soft=False):
+        """OpenFX 패널의 Prepare Noise Profile 버튼 (패널이 선택한 노드로 바뀔 때까지 재시도)."""
         box = None
         end = time.time() + (1.0 if soft else 2.0 if prep_box else 5)
         while time.time() < end and not box:
@@ -710,6 +837,12 @@ class Runner:
             raise Alert(f"{pre}: OpenFX 패널에서 'Prepare Noise Profile' 버튼을 찾지 못했습니다\n"
                         "(NR 노드에 Neat Video 가 있는지, OpenFX 패널 Settings 탭이 열려 있는지 확인)"
                         + (f"\n화면 저장: {p}" if p else ""))
+        return box
+
+    def press_prepare(self, pre, main, prep_box, soft=False):
+        box = self.find_prep(pre, main, prep_box, soft)
+        if box is None:
+            return None
         before = {w.hwnd for w in win.list_windows(RPROC)}
         self.mark("선택")
         self.status(f"{pre} · 프레임 준비 중")

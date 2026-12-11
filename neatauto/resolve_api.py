@@ -250,6 +250,10 @@ class ResolveLink:
         return bool(_call(item, "SetClipColor", color, default=False))
 
     @staticmethod
+    def clear_clip_color(item) -> bool:
+        return bool(_call(item, "ClearClipColor", default=False))
+
+    @staticmethod
     def item_start(item) -> int | None:
         s = _call(item, "GetStart")
         return int(s) if s is not None else None
