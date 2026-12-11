@@ -71,17 +71,35 @@ def test_win_import_safe():
     assert hasattr(win, "click")
 
 
-def test_node01_requires_node_bar(tpl):
-    from neatauto.vision import node01
-    t = tpl.raw("n01")
-    img = _canvas(4)
-    # 노드가 아닌 곳의 '01' 글자 (위에 바 없음)
-    img[600:600 + t.shape[0], 300:300 + t.shape[1]] = t
-    assert node01(img, t) is None
-    # 노드: 숫자 위 7px 에 밝은 바, 9px 에 어두운 줄
-    y, x = 300, 900
-    img[y:y + t.shape[0], x:x + t.shape[1]] = t
-    img[y - 7, x - 10:x + 40] = 162
-    img[y - 9, x - 10:x + 40] = 9
-    b = node01(img, t)
-    assert b is not None and (b.x, b.y) == (x, y)
+def _node_canvas():
+    """노드 3개: 소스에 연결된 건 가운데 노드 (가장 왼쪽 · 01 이 아님)."""
+    import cv2
+    canvas = np.full((1200, 2600, 3), 38, np.uint8)
+
+    def node(x, y):
+        cv2.rectangle(canvas, (x + 14, y), (x + 150, y + 120), (55, 55, 55), -1)          # 노드 몸통
+        tri = np.array([[x, y + 46], [x, y + 56], [x + 9, y + 51]], np.int32)             # 초록 입력 삼각형
+        cv2.fillPoly(canvas, [tri], (30, 200, 140))
+        tri2 = tri + [0, 43]
+        cv2.fillPoly(canvas, [tri2], (240, 170, 40))                                      # 파란 키 입력
+        cv2.rectangle(canvas, (x + 152, y + 46), (x + 161, y + 55), (30, 200, 140), -1)    # 초록 출력 사각형
+        return (x - 1, y + 51), (x + 162, y + 51)
+
+    a_in, a_out = node(900, 200)
+    b_in, b_out = node(300, 150)
+    c_in, c_out = node(1500, 600)
+    src = (100, 900)
+    cv2.circle(canvas, src, 5, (40, 200, 120), -1)
+    cv2.line(canvas, (src[0] + 8, src[1]), a_in, (150, 150, 150), 2, cv2.LINE_AA)
+    cv2.line(canvas, a_out, b_in, (150, 150, 150), 2, cv2.LINE_AA)       # A → B (뒤로 감)
+    cv2.line(canvas, b_out, c_in, (150, 150, 150), 2, cv2.LINE_AA)
+    for x, y in ((900, 200), (300, 150), (1500, 600)):     # 연결선 위에 커넥터를 다시 그림 (다빈치와 같은 순서)
+        node(x, y)
+    return canvas
+
+
+def test_first_node_follows_source_connection():
+    from neatauto.vision import first_node
+    x, y, how, n = first_node(_node_canvas())
+    assert how == "연결" and n == 3
+    assert 900 < x < 1050 and 200 < y < 300          # 가장 왼쪽(B) 이 아니라 소스에 연결된 A

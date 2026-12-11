@@ -21,7 +21,7 @@ import cv2
 
 from . import win
 from .resolve_api import ResolveError, ResolveLink, load_resolve
-from .vision import THRESH, Screen, Templates, find, max_bright, node01
+from .vision import THRESH, Screen, Templates, find, first_node, max_bright
 
 log = logging.getLogger("neatauto")
 
@@ -29,7 +29,6 @@ RPROC = "resolve.exe"
 
 # 4K 200% 화면 기준 좌표 (다른 배율이면 k 배)
 NR_TO_NODE = (54, 56)            # NR 라벨 템플릿 왼쪽 위 → 노드 썸네일 가운데
-N01_TO_NODE = (47, -40)          # 노드 번호 '01' 템플릿 왼쪽 위 → 노드 썸네일 가운데
 NEAT_AUTO = (125, 161)           # Neat 창 왼쪽 위 → Auto Profile 글자 가운데
 NEAT_CANCEL = (277, 33)          # Neat 창 오른쪽 아래 → Cancel 가운데
 NEAT_APPLY = (130, 33)           # Neat 창 오른쪽 아래 → Apply 가운데
@@ -360,17 +359,16 @@ class Runner:
                         how = "nr"
                         if labels is not None and "nr" not in labels:
                             neat = ResolveLink.neat_nodes(item)
-                            if neat and neat[0] == 1:
-                                how = "n01"                  # 라벨 없이 맨 앞에 Neat 노드가 있음 (전에 추가한 것)
-                            elif neat or neat is None or not self.add_missing:
-                                how = None                   # 다른 자리에 Neat 가 있거나, 확인할 수 없으면 손대지 않음
+                            if neat:
+                                how = "first"                # 라벨 없는 Neat 노드가 있음 (전에 맨 앞에 추가한 것일 수 있음)
+                            elif neat is None or not self.add_missing:
+                                how = None                   # 노드 안 도구를 읽을 수 없으면 손대지 않음
                             else:
                                 how = self.add_nr(pre, item)
-                        if how is None:
+                        if how is None or not self.process_clip(pre, how):
                             log.info("%s %s: NR 노드 없음 → 건너뜀", pre, name)
                             self.skipped += 1
                         else:
-                            self.process_clip(pre, how)
                             ResolveLink.set_clip_color(item, DONE_COLOR)
                             self.done += 1
                             since_save += 1
@@ -484,18 +482,23 @@ class Runner:
         self.times[step] = self.times.get(step, 0) + now - self._t
         self._t = now
 
-    def process_clip(self, pre, how="nr"):
-        """how: 'nr' = NR 라벨로 노드 선택, 'n01' = 01 번 노드 선택, None = 이미 선택돼 있음 (방금 추가한 노드)."""
+    def process_clip(self, pre, how="nr") -> bool:
+        """how: 'nr' = NR 라벨로 노드 선택, 'first' = 맨 앞 노드 선택(그 노드에 Neat 가 있을 때만 진행),
+        None = 이미 선택돼 있음 (방금 맨 앞에 붙여넣은 노드). 처리했으면 True."""
         nr_box, prep_box = self.boxes
         main = self.resolve_main()
         self._t = time.perf_counter()
         if how == "nr":
             nr_box = self.select_nr(pre, main, nr_box)
-        elif how == "n01":
-            self.select_node01(pre, main)
-        prep_box = self.press_prepare(pre, main, prep_box)
+        elif how == "first":
+            self.select_first(pre, main)
+        prep_box = self.press_prepare(pre, main, prep_box, soft=(how == "first"))
+        if prep_box is None:
+            log.info("%s: 맨 앞 노드에 Neat 가 없음", pre)
+            return False
         self.finish_neat(pre)
         self.boxes = [nr_box, prep_box]
+        return True
 
     def select_nr(self, pre, main, nr_box):
         self.status(f"{pre} · NR 노드 선택")
@@ -519,32 +522,34 @@ class Runner:
             log.info("%s: NR 노드 복사 (Ctrl+C)", pre)
         return box
 
-    def select_node01(self, pre, main):
-        self.status(f"{pre} · 첫 노드(01) 선택")
+    def select_first(self, pre, main):
+        """소스 입력에 연결된 맨 앞 노드를 클릭 (노드 번호와 상관없이)."""
+        self.status(f"{pre} · 맨 앞 노드 선택")
         k = self.k_of(main)
-        t = self.tpl.get("n01", round(192 * k))
         end = time.time() + 3
         while True:
-            g, off = self.grab_win(main)
-            b = node01(g, t, k, off)
-            if b:
+            x, y, w, h = win.vis_rect(main)
+            hit = first_node(self.scr.bgr(x, y, w, h), k, (x, y))
+            if hit:
                 break
             if time.time() > end:
-                p = self.save_debug("node01")
-                raise Alert(f"{pre}: 노드 에디터에서 01 번 노드를 찾지 못했습니다" + (f"\n화면 저장: {p}" if p else ""))
+                p = self.save_debug("firstnode")
+                raise Alert(f"{pre}: 노드 에디터에서 노드를 찾지 못했습니다" + (f"\n화면 저장: {p}" if p else ""))
             time.sleep(0.1)
+        nx, ny, how, n = hit
+        log.info("%s: 맨 앞 노드 (%s, 노드 %d개) → 클릭 %d,%d", pre, how, n, nx, ny)
         win.foreground(main)
-        self.click(b.x + round(N01_TO_NODE[0] * k), b.y + round(N01_TO_NODE[1] * k))
+        self.click(nx, ny)
         time.sleep(0.05)
 
     def add_nr(self, pre, item):
-        """맨 앞에 NR 노드 추가: 01 노드 선택 → Shift+S (앞에 시리얼 노드) → Ctrl+V (복사해 둔 NR 노드)."""
+        """맨 앞에 NR 노드 추가: 맨 앞 노드 선택 → Shift+S (앞에 시리얼 노드) → Ctrl+V (복사해 둔 NR 노드)."""
         if not self.nr_copied:
             raise Alert(f"{pre}: NR 노드가 없는데, 붙여넣을 NR 노드를 아직 복사하지 못했습니다.\n"
                         "NR 노드가 있는 클립에서 시작하세요.")
         before = ResolveLink.node_count(item)
         main = self.resolve_main()
-        self.select_node01(pre, main)
+        self.select_first(pre, main)
         self.status(f"{pre} · 맨 앞에 NR 노드 추가")
         win.hotkey([win.VK_SHIFT], ord("S"))
         end = time.time() + 3
@@ -559,9 +564,9 @@ class Runner:
         while time.time() < end:
             time.sleep(0.1)
             neat = ResolveLink.neat_nodes(item)
-            if neat is None or 1 in neat:
+            if neat is None or neat:
                 break
-        if neat is not None and 1 not in neat:
+        if neat is not None and not neat:
             p = self.save_debug("paste")
             raise Alert(f"{pre}: 맨 앞 노드에 NR 노드를 붙여넣지 못했습니다 (Ctrl+V)" + (f"\n화면 저장: {p}" if p else ""))
         labels = ResolveLink.labels(item) or []
@@ -569,13 +574,15 @@ class Runner:
         # 붙여넣은 노드가 이미 선택돼 있으므로 바로 Prepare 로
         return None
 
-    def press_prepare(self, pre, main, prep_box):
+    def press_prepare(self, pre, main, prep_box, soft=False):
         # Prepare Noise Profile (OpenFX 패널이 선택한 노드로 바뀔 때까지 재시도)
         box = None
-        end = time.time() + (2.0 if prep_box else 5)
+        end = time.time() + (1.0 if soft else 2.0 if prep_box else 5)
         while time.time() < end and not box:
             time.sleep(0.03)
             box = self.find_in("prep", main, prep_box)
+        if not box and soft:
+            return None
         if not box:
             p = self.save_debug("prep")
             raise Alert(f"{pre}: OpenFX 패널에서 'Prepare Noise Profile' 버튼을 찾지 못했습니다\n"
